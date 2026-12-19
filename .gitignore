@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+data/
+live_outputs/
+stock_data_cache*/
+Today_Buy_Signals_MAIN.*
+Today_Sell_Check_MAIN.*
+frontend/node_modules/
+frontend/dist/
+.venv/

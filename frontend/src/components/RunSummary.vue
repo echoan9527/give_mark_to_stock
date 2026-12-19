@@ -1,0 +1,83 @@
+<script setup lang="ts">
+import type { ScanRun } from '../types'
+import { formatDateTime } from '../format'
+
+defineProps<{
+  run: ScanRun | null
+  title: string
+}>()
+
+function statusText(status: string | undefined) {
+  const names: Record<string, string> = {
+    running: '运行中',
+    succeeded: '成功',
+    failed: '失败',
+    skipped: '跳过'
+  }
+  return status ? names[status] ?? status : '暂无'
+}
+
+function sourceText(source: string | null | undefined) {
+  const names: Record<string, string> = {
+    scheduled_scan: '定时扫描',
+    imported_outputs: '历史导入',
+    scan: '扫描任务'
+  }
+  return source ? names[source] ?? source : '-'
+}
+
+function pct(active: number | null, total: number | null) {
+  if (!active || !total) return '-'
+  return `${((active / total) * 100).toFixed(1)}%`
+}
+
+function regime(run: ScanRun | null) {
+  const value = run?.regime_controls?.regime
+  return typeof value === 'string' ? value : '-'
+}
+</script>
+
+<template>
+  <section class="summary">
+    <div class="summary-head">
+      <h2>{{ title }}</h2>
+      <span class="status" :class="run?.status">{{ statusText(run?.status) }}</span>
+    </div>
+    <div v-if="!run" class="empty">暂无归档批次。</div>
+    <dl v-else class="metrics">
+      <div>
+        <dt>执行日</dt>
+        <dd>{{ run.execution_date }}</dd>
+      </div>
+      <div>
+        <dt>批次时间</dt>
+        <dd>{{ formatDateTime(run.started_at) }}</dd>
+      </div>
+      <div>
+        <dt>信号日</dt>
+        <dd>{{ run.signal_date || '-' }}</dd>
+      </div>
+      <div>
+        <dt>市场环境</dt>
+        <dd>{{ regime(run) }}</dd>
+      </div>
+      <div>
+        <dt>来源</dt>
+        <dd>{{ sourceText(run.source) }}</dd>
+      </div>
+      <div>
+        <dt>可用覆盖</dt>
+        <dd>{{ run.active_count || 0 }}/{{ run.pool_count || 0 }} · {{ pct(run.active_count, run.pool_count) }}</dd>
+      </div>
+      <div>
+        <dt>买入候选</dt>
+        <dd>{{ run.buy_signals?.length || 0 }}</dd>
+      </div>
+      <div>
+        <dt>卖出检查</dt>
+        <dd>{{ run.sell_checks?.length || 0 }}</dd>
+      </div>
+    </dl>
+    <p v-if="run?.error" class="error">{{ run.error }}</p>
+  </section>
+</template>

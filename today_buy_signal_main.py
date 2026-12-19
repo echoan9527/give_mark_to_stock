@@ -6,6 +6,7 @@ import os
 import time
 import random
 import shutil
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import html
 
@@ -37,6 +38,9 @@ LIVE_CONFIG = {
     # 实盘执行纪律：正常下一交易日开盘买，错过后只在信号日收盘价 +2% 内考虑补买。
     "NORMAL_MAX_BUY_GAP_RATE": 0.04,
     "MISSED_BUY_MAX_GAP_FROM_SIGNAL_CLOSE": 0.02,
+
+    "PROGRESS_EVERY": 300,
+    "PROGRESS_INTERVAL_SECONDS": 60,
 }
 
 POSITION_COLUMNS = [
@@ -52,6 +56,52 @@ POSITION_COLUMNS = [
     "信号日市场环境",
     "备注",
 ]
+
+SELL_COLUMNS = [
+    "代码",
+    "名称",
+    "买入日",
+    "扫描日",
+    "买入价",
+    "买入数量",
+    "最新收盘价",
+    "当前盈亏率",
+    "持仓天数",
+    "最高收盘价",
+    "从高点回撤",
+    "MA20",
+    "RSI14",
+    "当前市场环境",
+    "信号日市场环境",
+    "连续弱市天数",
+    "累计弱市天数",
+    "最大连续弱市天数",
+    "近3日破位天数",
+    "持仓市值",
+    "止损线",
+    "止盈启动线",
+    "备注",
+    "操作建议",
+    "触发原因",
+    "参考止损价",
+]
+
+
+@dataclass
+class ScanResult:
+    target_date: str
+    signal_date: datetime
+    benchmark_date: datetime | None
+    pool_count: int
+    active_count: int
+    signal_day_count: int
+    market_state: dict
+    regime_controls: dict
+    params: dict
+    signals: pd.DataFrame
+    sells: pd.DataFrame
+    positions: pd.DataFrame
+    output_paths: tuple
 
 
 def ensure_live_cache_dir():
@@ -114,8 +164,10 @@ def recalc_stock_indicators(df):
     df["MA60_prev5"] = df["MA60"].shift(5)
     df["MA20_prev5"] = df["MA20"].shift(5)
     df["High_20"] = df["收盘"].rolling(20).max().shift(1)
+    df["成交额估算"] = df["收盘"] * df["成交量"]
+    df["Amount_MA20"] = df["成交额估算"].rolling(20).mean()
     df = bt.ensure_stock_runtime_columns(df)
-    return df.dropna()
+    return df.dropna(subset=["开盘", "最高", "最低", "收盘", "成交量"])
 
 
 def fetch_stock_increment(symbol, start_date, end_date):
@@ -182,20 +234,34 @@ def load_live_stock_data(symbol, name, scan_end):
     return combined
 
 
-def load_live_market_data(scan_end):
+def load_live_market_data(scan_end, stats=None):
     pool = bt.get_filtered_market_pool()
-    print("[*] 正在加载主板实盘缓存/增量数据...")
+    if stats is not None:
+        stats["pool_count"] = len(pool)
+    print("[*] 正在加载主板实盘缓存/增量数据...", flush=True)
     market_data, active_pool = {}, {}
     skipped = 0
+    started_at = time.time()
+    last_progress_at = started_at
+    progress_every = max(1, int(LIVE_CONFIG.get("PROGRESS_EVERY", 20)))
+    progress_interval = max(1, int(LIVE_CONFIG.get("PROGRESS_INTERVAL_SECONDS", 60)))
     for idx, (code, name) in enumerate(pool.items(), start=1):
+        now = time.time()
+        if idx == 1 or idx % progress_every == 0 or now - last_progress_at >= progress_interval:
+            elapsed = time.time() - started_at
+            print(
+                f"    进度 {idx}/{len(pool)} | 当前 {code} {name} | "
+                f"有效 {len(market_data)} | 跳过 {skipped} | 耗时 {elapsed:.0f}s",
+                flush=True,
+            )
+            last_progress_at = now
+
         df = load_live_stock_data(code, name, scan_end)
         if df is None:
             skipped += 1
             continue
         market_data[code] = df
         active_pool[code] = name
-        if idx % 300 == 0:
-            print(f"    进度 {idx}/{len(pool)} | 有效 {len(market_data)} | 跳过 {skipped}")
     print(f"[*] 实盘可用标的共计 {len(market_data)} 只，过滤/缺失 {skipped} 只。")
     return market_data, active_pool
 
@@ -259,6 +325,7 @@ def build_live_signal_row(symbol, name, df, scan_date, score, rank_score, market
     normal_max_buy_price = close * (1 + LIVE_CONFIG["NORMAL_MAX_BUY_GAP_RATE"])
     missed_buy_max_price = close * (1 + LIVE_CONFIG["MISSED_BUY_MAX_GAP_FROM_SIGNAL_CLOSE"])
     stop_loss_ref = close * (1 + LIVE_CONFIG["STOP_LOSS_RATE"])
+    trail_profit_ref = close * (1 + bt.CONFIG["TRAIL_PROFIT_TRIGGER"])
 
     return {
         "代码": str(symbol).zfill(6),
@@ -271,6 +338,7 @@ def build_live_signal_row(symbol, name, df, scan_date, score, rank_score, market
         "次日最高可买价": round(normal_max_buy_price, 3),
         "错过补买最高价": round(missed_buy_max_price, 3),
         "止损参考价": round(stop_loss_ref, 3),
+        "止盈参考价": round(trail_profit_ref, 3),
         "建议单票仓位": regime_controls["position_per_stock"],
         "当前环境最多持仓": regime_controls["max_holdings"],
         "RSI14": round(bt.safe_float(row["RSI14"]), 2),
@@ -368,34 +436,55 @@ def evaluate_position(row, df, scan_date, market_context, stock_pool):
     shares = int(bt.safe_float(position_value(row, "买入数量", 0), 0))
     signal_regime = str(position_value(row, "信号日市场环境", "")).strip()
     note = str(position_value(row, "备注", "")).strip()
+    scan_date_str = scan_date.strftime("%Y-%m-%d") if hasattr(scan_date, "strftime") else str(scan_date)
 
-    if pd.isna(buy_date) or pd.isna(buy_price) or buy_price <= 0:
-        return {
-            "代码": symbol,
-            "名称": name,
-            "操作建议": "检查持仓数据",
-            "触发原因": "买入日或买入价缺失",
-        }
-    if df is None or df.empty or scan_date not in df.index:
+    def base_result():
         return {
             "代码": symbol,
             "名称": name,
             "买入日": buy_date.strftime("%Y-%m-%d") if not pd.isna(buy_date) else "",
-            "买入价": buy_price,
-            "操作建议": "检查行情数据",
-            "触发原因": "没有找到该持仓的最新行情",
+            "扫描日": scan_date_str,
+            "买入价": round(buy_price, 3) if not pd.isna(buy_price) else np.nan,
+            "买入数量": shares,
+            "最新收盘价": np.nan,
+            "当前盈亏率": np.nan,
+            "持仓天数": np.nan,
+            "最高收盘价": np.nan,
+            "从高点回撤": np.nan,
+            "MA20": np.nan,
+            "RSI14": np.nan,
+            "当前市场环境": market_context.get(scan_date, {}).get("regime", ""),
+            "信号日市场环境": signal_regime,
+            "连续弱市天数": np.nan,
+            "累计弱市天数": np.nan,
+            "最大连续弱市天数": np.nan,
+            "近3日破位天数": "",
+            "持仓市值": np.nan,
+            "止损线": round(buy_price * (1 + LIVE_CONFIG["STOP_LOSS_RATE"]), 3) if not pd.isna(buy_price) else np.nan,
+            "止盈启动线": round(buy_price * (1 + bt.CONFIG["TRAIL_PROFIT_TRIGGER"]), 3) if not pd.isna(buy_price) else np.nan,
+            "备注": note,
+            "操作建议": "",
+            "触发原因": "",
+            "参考止损价": round(buy_price * (1 + LIVE_CONFIG["STOP_LOSS_RATE"]), 3) if not pd.isna(buy_price) else np.nan,
         }
+
+    if pd.isna(buy_date) or pd.isna(buy_price) or buy_price <= 0:
+        result = base_result()
+        result["操作建议"] = "检查持仓数据"
+        result["触发原因"] = "买入日或买入价缺失"
+        return result
+    if df is None or df.empty or scan_date not in df.index:
+        result = base_result()
+        result["操作建议"] = "检查行情数据"
+        result["触发原因"] = "没有找到该持仓的最新行情"
+        return result
 
     history = df.loc[(df.index >= buy_date) & (df.index <= scan_date)]
     if history.empty:
-        return {
-            "代码": symbol,
-            "名称": name,
-            "买入日": buy_date.strftime("%Y-%m-%d"),
-            "买入价": buy_price,
-            "操作建议": "检查持仓数据",
-            "触发原因": "买入日晚于当前扫描日或行情不足",
-        }
+        result = base_result()
+        result["操作建议"] = "检查持仓数据"
+        result["触发原因"] = "买入日晚于当前扫描日或行情不足"
+        return result
 
     today_k = df.loc[scan_date]
     close = bt.safe_float(today_k["收盘"])
@@ -471,8 +560,9 @@ def evaluate_position(row, df, scan_date, market_context, stock_pool):
     }
 
 
-def build_sell_check(market_data, stock_pool, scan_date, market_context):
-    positions = load_positions()
+def build_sell_check(market_data, stock_pool, scan_date, market_context, positions=None):
+    if positions is None:
+        positions = load_positions()
     rows = []
     for _, pos in positions.iterrows():
         symbol = normalize_position_code(pos.get("代码"))
@@ -483,7 +573,15 @@ def build_sell_check(market_data, stock_pool, scan_date, market_context):
 
     sell_df = pd.DataFrame(rows)
     if not sell_df.empty:
-        sell_df.sort_values(by=["操作建议", "当前盈亏率"], ascending=[False, True], inplace=True)
+        for col in SELL_COLUMNS:
+            if col not in sell_df.columns:
+                sell_df[col] = np.nan
+        sell_df = sell_df[SELL_COLUMNS]
+        sell_df["当前盈亏率"] = pd.to_numeric(sell_df["当前盈亏率"], errors="coerce")
+        sell_df["操作建议"] = sell_df["操作建议"].fillna("")
+        sell_df["_sell_flag"] = sell_df["操作建议"].eq("明日开盘卖出")
+        sell_df.sort_values(by=["_sell_flag", "当前盈亏率"], ascending=[False, True], na_position="last", inplace=True)
+        sell_df.drop(columns=["_sell_flag"], inplace=True)
     return sell_df
 
 
@@ -611,8 +709,8 @@ def render_sell_report(output_path, sell_df, scan_date):
         f.write(html_content)
 
 
-def save_outputs(signal_df, sell_df, scan_date, market_state, regime_controls, stock_count):
-    run_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+def save_outputs(signal_df, sell_df, scan_date, market_state, regime_controls, stock_count, publish=True, run_stamp=None):
+    run_stamp = run_stamp or datetime.now().strftime("%Y%m%d_%H%M%S")
     output_dir = os.path.join(LIVE_CONFIG["OUTPUT_ROOT"], f"MAIN_{scan_date.strftime('%Y%m%d')}_{run_stamp}")
     os.makedirs(output_dir, exist_ok=True)
 
@@ -625,15 +723,22 @@ def save_outputs(signal_df, sell_df, scan_date, market_state, regime_controls, s
     sell_df.to_csv(sell_csv_path, index=False, encoding="utf-8-sig")
     render_html_report(html_path, signal_df, scan_date, market_state, regime_controls, stock_count)
     render_sell_report(sell_html_path, sell_df, scan_date)
-    shutil.copyfile(csv_path, LIVE_CONFIG["LATEST_CSV_ALIAS"])
-    shutil.copyfile(html_path, LIVE_CONFIG["LATEST_HTML_ALIAS"])
-    shutil.copyfile(sell_csv_path, LIVE_CONFIG["LATEST_SELL_CSV_ALIAS"])
-    shutil.copyfile(sell_html_path, LIVE_CONFIG["LATEST_SELL_HTML_ALIAS"])
+    if publish:
+        publish_latest((output_dir, csv_path, html_path, sell_csv_path, sell_html_path))
     return output_dir, csv_path, html_path, sell_csv_path, sell_html_path
 
 
-def run_live_scanner():
-    scan_end = LIVE_CONFIG["SCAN_END_DATE"] or datetime.now().strftime("%Y%m%d")
+def publish_latest(paths):
+    _, csv_path, html_path, sell_csv_path, sell_html_path = paths
+    for source, alias in zip(
+        (csv_path, html_path, sell_csv_path, sell_html_path),
+        ("LATEST_CSV_ALIAS", "LATEST_HTML_ALIAS", "LATEST_SELL_CSV_ALIAS", "LATEST_SELL_HTML_ALIAS"),
+    ):
+        shutil.copyfile(source, LIVE_CONFIG[alias])
+
+
+def run_scan(target_date, *, publish=True, run_stamp=None):
+    scan_end = pd.to_datetime(target_date).strftime("%Y%m%d")
     apply_live_overrides(scan_end)
     params = {
         "BUY_SCORE_THRESHOLD": LIVE_CONFIG["BUY_SCORE_THRESHOLD"],
@@ -647,16 +752,16 @@ def run_live_scanner():
     print(f"[*] 当前冻结参数: {params}")
     print("[*] 股票池: 主板全量；数据口径: 前复权日线。")
 
+    positions = load_positions()
     benchmark_data = load_live_benchmark(scan_end)
-    market_data, stock_pool = load_live_market_data(scan_end)
+    load_stats = {}
+    market_data, stock_pool = load_live_market_data(scan_end, load_stats)
     if not market_data:
-        print("[!] 没有可用股票数据，无法生成今日信号。")
-        return
+        raise RuntimeError("没有可用股票数据，无法生成信号")
 
     scan_date = find_scan_date(benchmark_data, market_data)
     if scan_date is None:
-        print("[!] 未找到可扫描交易日。")
-        return
+        raise RuntimeError("未找到可扫描交易日")
 
     market_context = bt.build_market_context(benchmark_data, market_data)
     board_profile = bt.get_board_profile("MAIN")
@@ -718,16 +823,44 @@ def run_live_scanner():
     if not signal_df.empty:
         signal_df.sort_values(by=["买入分数", "排序分", "20日均成交额"], ascending=False, inplace=True)
 
-    sell_df = build_sell_check(market_data, stock_pool, scan_date, market_context)
-    output_dir, csv_path, html_path, sell_csv_path, sell_html_path = save_outputs(
+    sell_df = build_sell_check(market_data, stock_pool, scan_date, market_context, positions=positions)
+    output_paths = save_outputs(
         signal_df,
         sell_df,
         scan_date,
         market_state,
         regime_controls,
         len(stock_pool),
+        publish=publish,
+        run_stamp=run_stamp,
+    )
+    benchmark_date = benchmark_data.index[-1] if benchmark_data is not None and not benchmark_data.empty else None
+    return ScanResult(
+        target_date=scan_end,
+        signal_date=scan_date,
+        benchmark_date=benchmark_date,
+        pool_count=load_stats["pool_count"],
+        active_count=len(market_data),
+        signal_day_count=sum(scan_date in df.index for df in market_data.values()),
+        market_state=market_state,
+        regime_controls=regime_controls,
+        params=params,
+        signals=signal_df,
+        sells=sell_df,
+        positions=positions.copy(),
+        output_paths=output_paths,
     )
 
+
+def run_live_scanner():
+    target_date = LIVE_CONFIG["SCAN_END_DATE"] or datetime.now().strftime("%Y%m%d")
+    try:
+        result = run_scan(target_date)
+    except RuntimeError as exc:
+        print(f"[!] {exc}")
+        return
+    signal_df, sell_df = result.signals, result.sells
+    output_dir, csv_path, html_path, sell_csv_path, sell_html_path = result.output_paths
     print("\n==================== 【持仓卖出检查】 ====================")
     if sell_df.empty:
         print(f"[*] 当前没有持仓记录。请在 {LIVE_CONFIG['POSITION_FILE']} 中维护实盘持仓。")
@@ -749,7 +882,7 @@ def run_live_scanner():
     if signal_df.empty:
         print("[*] 今日没有候选信号。")
     else:
-        display_cols = ["代码", "名称", "市场环境", "买入分数", "收盘价", "次日最高可买价", "错过补买最高价", "止损参考价", "建议单票仓位"]
+        display_cols = ["代码", "名称", "市场环境", "买入分数", "收盘价", "次日最高可买价", "错过补买最高价", "止损参考价", "止盈参考价", "建议单票仓位"]
         display_df = signal_df[display_cols].copy()
         display_df["建议单票仓位"] = display_df["建议单票仓位"].map(format_pct)
         try:

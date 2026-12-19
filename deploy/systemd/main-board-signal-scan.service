@@ -1,0 +1,18 @@
+[Unit]
+Description=Main board scheduled signal scan
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=stockscan
+Group=stockscan
+WorkingDirectory=/opt/main-board-signal/current
+EnvironmentFile=/etc/main-board-signal/env
+StateDirectory=main-board-signal
+LogsDirectory=main-board-signal
+ExecStart=/opt/main-board-signal/venv/bin/python -m scan_service.job --db ${SCAN_DB_PATH} --min-coverage ${SCAN_MIN_COVERAGE}
+TimeoutStartSec=3h
+NoNewPrivileges=true
+PrivateTmp=true
+
