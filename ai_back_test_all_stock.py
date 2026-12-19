@@ -10,6 +10,7 @@ Author: Chengya (程永安)
 Description: 动态多板块量化回测引擎 (支持板块开关：ALL-全市场, MAIN-主板, CYB-创业板, KCB-科创板)
 '''
 import os
+import sys
 import time
 import random
 import itertools
@@ -19,16 +20,22 @@ import akshare as ak
 import numpy as np
 import pandas as pd
 
-# ================= 终极网络补丁：彻底屏蔽 macOS 系统代理 =================
-# 1. 强制清空可能残留的环境变量（用 del 比设为空字符串更彻底）
-for k in ['http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY']:
-    if k in os.environ:
-        del os.environ[k]
 
-# 2. 动用核弹级指令：要求 requests 库对所有域名（*）强制直连
-os.environ["NO_PROXY"] = "*"
-os.environ["no_proxy"] = "*"
-# ==============================================================================
+def configure_network_proxy(platform=None, environ=None):
+    """macOS 本地默认屏蔽系统代理直连新浪；非 macOS 服务器或设置 ALLOW_PROXY=1 时保留代理配置。"""
+    env = os.environ if environ is None else environ
+    plat = sys.platform if platform is None else platform
+    allow_proxy = str(env.get("ALLOW_PROXY", "")).strip().lower() in {"1", "true", "yes"}
+    if allow_proxy or plat != "darwin":
+        return False
+    for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+        env.pop(k, None)
+    env["NO_PROXY"] = "*"
+    env["no_proxy"] = "*"
+    return True
+
+
+configure_network_proxy()
 
 # ==============================================================================
 # 专属量化回测引擎 (v5.8 板块开关融合版)
@@ -684,8 +691,10 @@ PARAM_GRID = {
 }
 
 CACHE_DIR = f"stock_data_cache_{CONFIG['TARGET_BOARD'].lower()}"
-if not os.path.exists(CACHE_DIR):
-    os.makedirs(CACHE_DIR)
+
+
+def ensure_cache_dir():
+    os.makedirs(CACHE_DIR, exist_ok=True)
 
 # ==================== 1. 数据获取与缓存层 ====================
 def get_board_profile(board_mode=None):
@@ -1138,7 +1147,60 @@ def is_ma20_breakdown(df, current_date, regime):
         return False
     return bool((history["收盘"] < history["MA20"]).all())
 
+
+def evaluate_exit(
+    df,
+    current_date,
+    *,
+    buy_price,
+    highest_close,
+    holding_days,
+    regime,
+    signal_regime="",
+    weak_regime_days=0,
+    params=None,
+):
+    """统一持仓卖出判断逻辑，供回测引擎与实盘扫描共同调用。"""
+    params = params or {}
+    stop_loss_rate = params.get("STOP_LOSS_RATE", -0.09)
+    max_hold_days = params.get("MAX_HOLD_DAYS", 20)
+    rsi_oversold = params.get("RSI_OVERSOLD", 80)
+    time_sunk_tolerance = params.get("TIME_SUNK_TOLERANCE", 0.03)
+
+    today_k = df.loc[current_date]
+    close = safe_float(today_k["收盘"])
+    rsi14 = safe_float(today_k["RSI14"])
+    return_rate = (close - buy_price) / buy_price
+
+    effective_stop_loss_rate = stop_loss_rate
+    if regime == "弱" and CONFIG.get("WEAK_STOP_LOSS_RATE") is not None:
+        effective_stop_loss_rate = CONFIG["WEAK_STOP_LOSS_RATE"]
+
+    pos_view = {
+        "weak_regime_days": weak_regime_days,
+        "entry_snapshot": {"信号日市场环境": signal_regime},
+    }
+
+    if return_rate <= effective_stop_loss_rate:
+        return "绝对止损"
+    if is_ma20_breakdown(df, current_date, regime):
+        return "破位防守"
+    if should_trigger_weak_holding_exit(pos_view, return_rate, regime):
+        return "转弱持仓退出"
+    if (
+        highest_close >= buy_price * (1 + CONFIG["TRAIL_PROFIT_TRIGGER"])
+        and close <= highest_close * (1 - CONFIG["TRAIL_DRAWDOWN_RATE"])
+    ):
+        return "回撤止盈"
+    if CONFIG["ENABLE_EXCITEMENT_TAKE_PROFIT"] and return_rate > 0.15 and rsi14 > rsi_oversold:
+        return "亢奋止盈"
+    if holding_days >= max_hold_days and -time_sunk_tolerance <= return_rate <= time_sunk_tolerance:
+        return "沉没止损"
+    return ""
+
+
 def prepare_stock_data(symbol, stock_name):
+    ensure_cache_dir()
     prefix = "sh" if symbol.startswith(("60", "68")) else "sz"
     full_symbol = f"{prefix}{symbol}"
     cache_filepath = os.path.join(CACHE_DIR, f"{full_symbol}_{CONFIG['TRAIN_START']}_{CONFIG['TEST_END']}.csv")
@@ -1195,6 +1257,7 @@ def load_all_market_data():
     return market_data, active_pool
 
 def load_benchmark_data():
+    ensure_cache_dir()
     cache_filepath = os.path.join(CACHE_DIR, f"sh000300_benchmark_{CONFIG['TRAIN_START']}_{CONFIG['TEST_END']}.csv")
     if os.path.exists(cache_filepath):
         try:
@@ -2934,24 +2997,17 @@ def execute_single_backtest(params, market_data, stock_pool, benchmark_data, mar
             else:
                 pos["weak_regime_days"] = 0
             pos["highest"] = max(pos["highest"], today_k["收盘"])
-            return_rate = (today_k["收盘"] - pos["cost"]) / pos["cost"]
-            effective_stop_loss_rate = stop_loss_rate
-            if regime_controls["regime"] == "弱" and CONFIG.get("WEAK_STOP_LOSS_RATE") is not None:
-                effective_stop_loss_rate = CONFIG["WEAK_STOP_LOSS_RATE"]
-
-            sell_reason = ""
-            if return_rate <= effective_stop_loss_rate:
-                sell_reason = "绝对止损"
-            elif is_ma20_breakdown(market_data[symbol], current_date, regime_controls["regime"]):
-                sell_reason = "破位防守"
-            elif should_trigger_weak_holding_exit(pos, return_rate, regime_controls["regime"]):
-                sell_reason = "转弱持仓退出"
-            elif pos["highest"] >= pos["cost"] * (1 + CONFIG["TRAIL_PROFIT_TRIGGER"]) and today_k["收盘"] <= pos["highest"] * (1 - CONFIG["TRAIL_DRAWDOWN_RATE"]):
-                sell_reason = "回撤止盈"
-            elif CONFIG["ENABLE_EXCITEMENT_TAKE_PROFIT"] and return_rate > 0.15 and today_k["RSI14"] > rsi_oversold:
-                sell_reason = "亢奋止盈"
-            elif pos["days"] >= max_hold_days and -time_sunk_tolerance <= return_rate <= time_sunk_tolerance:
-                sell_reason = "沉没止损"
+            sell_reason = evaluate_exit(
+                market_data[symbol],
+                current_date,
+                buy_price=pos["cost"],
+                highest_close=pos["highest"],
+                holding_days=pos["days"],
+                regime=regime_controls["regime"],
+                signal_regime=pos.get("entry_snapshot", {}).get("信号日市场环境", ""),
+                weak_regime_days=pos.get("weak_regime_days", 0),
+                params=params,
+            )
 
             if sell_reason: pending_sells.append((date_idx + sell_execution_delay, symbol, sell_reason))
 

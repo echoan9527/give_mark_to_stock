@@ -115,15 +115,20 @@ sudo chown -R stockscan:stockscan /opt/main-board-signal /var/lib/main-board-sig
 
 ## 8. 上传项目代码
 
-在你的 Mac 本地项目目录执行：
+在你的 Mac 本地项目目录执行（排除运行数据，避免覆盖服务器上的缓存、批次和持仓）：
 
 ```bash
-cd /Users/ancheng/Desktop/mySpace/MyApplication/give_mark_to_stock
+cd /Users/ancheng/Desktop/mySpace/AI尝试和应用/MyApplication/每日股票评分/give_mark_to_stock
 rsync -av --delete \
   --exclude '.git' \
   --exclude 'frontend/node_modules' \
   --exclude 'frontend/dist' \
   --exclude '__pycache__' \
+  --exclude 'data' \
+  --exclude 'live_outputs' \
+  --exclude 'stock_data_cache*' \
+  --exclude 'Live_Positions_MAIN.csv' \
+  --exclude 'Today_*' \
   ./ ubuntu@SERVER_IP:/tmp/give_mark_to_stock/
 ```
 
@@ -131,26 +136,35 @@ rsync -av --delete \
 
 ```bash
 ssh ubuntu@SERVER_IP
-sudo rsync -av --delete /tmp/give_mark_to_stock/ /opt/main-board-signal/current/
+sudo rsync -av --delete \
+  --exclude 'data' \
+  --exclude 'live_outputs' \
+  --exclude 'stock_data_cache*' \
+  --exclude 'Live_Positions_MAIN.csv' \
+  --exclude 'Today_*' \
+  /tmp/give_mark_to_stock/ /opt/main-board-signal/current/
 sudo chown -R stockscan:stockscan /opt/main-board-signal/current
 ```
 
-## 9. 可选：上传本地股票缓存
+## 9. 可选：上传本地股票缓存与运行数据
 
-强烈建议上传本地已有缓存，可以减少服务器第一次扫描的历史数据拉取量。
+运行数据统一存放在 `/var/lib/main-board-signal/`，与代码目录完全隔离。强烈建议上传本地已有缓存和持仓文件：
 
 在 Mac 本地执行：
 
 ```bash
-cd /Users/ancheng/Desktop/mySpace/MyApplication/give_mark_to_stock
+cd /Users/ancheng/Desktop/mySpace/AI尝试和应用/MyApplication/每日股票评分/give_mark_to_stock
 rsync -av stock_data_cache_live_main/ ubuntu@SERVER_IP:/tmp/stock_data_cache_live_main/
+rsync -av Live_Positions_MAIN.csv ubuntu@SERVER_IP:/tmp/Live_Positions_MAIN.csv
 ```
 
 在服务器执行：
 
 ```bash
-sudo rsync -av /tmp/stock_data_cache_live_main/ /opt/main-board-signal/current/stock_data_cache_live_main/
-sudo chown -R stockscan:stockscan /opt/main-board-signal/current/stock_data_cache_live_main
+sudo mkdir -p /var/lib/main-board-signal/stock_data_cache_live_main /var/lib/main-board-signal/live_outputs /var/lib/main-board-signal/latest
+sudo rsync -av /tmp/stock_data_cache_live_main/ /var/lib/main-board-signal/stock_data_cache_live_main/
+sudo cp /tmp/Live_Positions_MAIN.csv /var/lib/main-board-signal/Live_Positions_MAIN.csv
+sudo chown -R stockscan:stockscan /var/lib/main-board-signal
 ```
 
 如需保留你本地已有归档，也可以上传：
@@ -163,9 +177,9 @@ rsync -av data/scan_runs.sqlite3 ubuntu@SERVER_IP:/tmp/scan_runs.sqlite3
 服务器上再执行：
 
 ```bash
-sudo rsync -av /tmp/live_outputs/ /opt/main-board-signal/current/live_outputs/
+sudo rsync -av /tmp/live_outputs/ /var/lib/main-board-signal/live_outputs/
 sudo cp /tmp/scan_runs.sqlite3 /var/lib/main-board-signal/scan_runs.sqlite3
-sudo chown -R stockscan:stockscan /opt/main-board-signal/current/live_outputs /var/lib/main-board-signal
+sudo chown -R stockscan:stockscan /var/lib/main-board-signal
 ```
 
 如果不上传 SQLite，也可以后面在服务器重新导入 `live_outputs`。
@@ -216,6 +230,10 @@ sudo nano /etc/main-board-signal/env
 TZ=Asia/Shanghai
 PYTHONUNBUFFERED=1
 SCAN_DB_PATH=/var/lib/main-board-signal/scan_runs.sqlite3
+LIVE_CACHE_DIR=/var/lib/main-board-signal/stock_data_cache_live_main
+LIVE_OUTPUT_ROOT=/var/lib/main-board-signal/live_outputs
+LIVE_POSITION_FILE=/var/lib/main-board-signal/Live_Positions_MAIN.csv
+LIVE_LATEST_DIR=/var/lib/main-board-signal/latest
 SCAN_MIN_COVERAGE=0.8
 ```
 
@@ -268,7 +286,7 @@ PY
 
 ```bash
 cd /opt/main-board-signal/current
-sudo -u stockscan /opt/main-board-signal/venv/bin/python -m scan_service.import_outputs live_outputs --db /var/lib/main-board-signal/scan_runs.sqlite3 --replace
+sudo -u stockscan /opt/main-board-signal/venv/bin/python -m scan_service.import_outputs /var/lib/main-board-signal/live_outputs --db /var/lib/main-board-signal/scan_runs.sqlite3 --replace
 ```
 
 确认数据库可读取：
@@ -307,7 +325,14 @@ curl http://127.0.0.1:8000/api/v1/healthz
 {"status":"ok"}
 ```
 
-## 16. 配置 Nginx
+## 16. 配置 Nginx（含 Basic Auth 与 HTTPS）
+
+先创建访问账号密码（保护个人持仓与归档结果）：
+
+```bash
+sudo apt-get install -y apache2-utils
+sudo htpasswd -c /etc/nginx/.main-board-signal.htpasswd your_username
+```
 
 复制配置：
 
@@ -334,6 +359,13 @@ server_name _;
 sudo ln -sf /etc/nginx/sites-available/main-board-signal.conf /etc/nginx/sites-enabled/main-board-signal.conf
 sudo nginx -t
 sudo systemctl reload nginx
+```
+
+强烈建议绑定域名并启用 Let's Encrypt HTTPS（Basic Auth 需配合 HTTPS 使用）：
+
+```bash
+sudo apt-get install -y certbot python3-certbot-nginx
+sudo certbot --nginx -d 你的域名 --redirect
 ```
 
 浏览器访问：
@@ -438,29 +470,40 @@ ls -lh /var/lib/main-board-signal/logs/
 
 ```bash
 df -h
-du -sh /opt/main-board-signal/current/stock_data_cache_live_main
-du -sh /opt/main-board-signal/current/live_outputs
+du -sh /var/lib/main-board-signal/stock_data_cache_live_main
+du -sh /var/lib/main-board-signal/live_outputs
 du -sh /var/lib/main-board-signal
 ```
 
 ## 20. 更新部署
 
-本地改完代码后重新上传：
+本地改完代码后重新上传（排除运行数据）：
 
 ```bash
-cd /Users/ancheng/Desktop/mySpace/MyApplication/give_mark_to_stock
+cd /Users/ancheng/Desktop/mySpace/AI尝试和应用/MyApplication/每日股票评分/give_mark_to_stock
 rsync -av --delete \
   --exclude '.git' \
   --exclude 'frontend/node_modules' \
   --exclude 'frontend/dist' \
   --exclude '__pycache__' \
+  --exclude 'data' \
+  --exclude 'live_outputs' \
+  --exclude 'stock_data_cache*' \
+  --exclude 'Live_Positions_MAIN.csv' \
+  --exclude 'Today_*' \
   ./ ubuntu@SERVER_IP:/tmp/give_mark_to_stock/
 ```
 
 服务器上更新：
 
 ```bash
-sudo rsync -av --delete /tmp/give_mark_to_stock/ /opt/main-board-signal/current/
+sudo rsync -av --delete \
+  --exclude 'data' \
+  --exclude 'live_outputs' \
+  --exclude 'stock_data_cache*' \
+  --exclude 'Live_Positions_MAIN.csv' \
+  --exclude 'Today_*' \
+  /tmp/give_mark_to_stock/ /opt/main-board-signal/current/
 sudo chown -R stockscan:stockscan /opt/main-board-signal/current
 
 cd /opt/main-board-signal/current
@@ -491,22 +534,21 @@ sudo systemctl restart main-board-signal-scan.timer
 
 ## 21. 备份
 
-至少备份：
+运行数据已统一收敛在 `/var/lib/main-board-signal/`：
 
 ```text
 /var/lib/main-board-signal/scan_runs.sqlite3
 /var/lib/main-board-signal/logs/
-/opt/main-board-signal/current/live_outputs/
-/opt/main-board-signal/current/Live_Positions_MAIN.csv
+/var/lib/main-board-signal/live_outputs/
+/var/lib/main-board-signal/Live_Positions_MAIN.csv
 ```
 
-备份命令示例：
+备份命令示例（排除体积较大的行情缓存目录）：
 
 ```bash
 sudo tar -czf /opt/main-board-signal/backup-$(date +%F).tgz \
-  /var/lib/main-board-signal \
-  /opt/main-board-signal/current/live_outputs \
-  /opt/main-board-signal/current/Live_Positions_MAIN.csv
+  --exclude='stock_data_cache_live_main' \
+  /var/lib/main-board-signal
 ```
 
 ## 22. 常见问题

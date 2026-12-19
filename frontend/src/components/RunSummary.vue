@@ -45,6 +45,23 @@ function regime(run: ScanRun | null) {
   const value = run?.regime_controls?.regime
   return typeof value === 'string' ? value : '-'
 }
+
+function slotText(run: ScanRun) {
+  const controls = run.regime_controls
+  if (!controls) return '-'
+  const maxHoldings = typeof controls.max_holdings === 'number' ? controls.max_holdings : null
+  const remaining = typeof controls.remaining_slots === 'number' ? controls.remaining_slots : null
+  const current = typeof controls.current_holdings === 'number' ? controls.current_holdings : null
+  if (remaining !== null && maxHoldings !== null) {
+    return `${remaining}/${maxHoldings}${current !== null ? `（持仓 ${current}）` : ''}`
+  }
+  return maxHoldings !== null ? `上限 ${maxHoldings}` : '-'
+}
+
+function riskNote(run: ScanRun | null) {
+  const note = run?.regime_controls?.risk_cooldown_note
+  return typeof note === 'string' ? note : ''
+}
 </script>
 
 <template>
@@ -80,6 +97,10 @@ function regime(run: ScanRun | null) {
         <dd>{{ coverageText(run) }}</dd>
       </div>
       <div>
+        <dt>剩余可开仓</dt>
+        <dd>{{ slotText(run) }}</dd>
+      </div>
+      <div>
         <dt>买入候选</dt>
         <dd>{{ run.buy_signals?.length || 0 }}</dd>
       </div>
@@ -88,6 +109,7 @@ function regime(run: ScanRun | null) {
         <dd>{{ run.sell_checks?.length || 0 }}</dd>
       </div>
     </dl>
-    <p v-if="run?.error" class="error">{{ run.error }}</p>
+    <p v-if="riskNote(run)" class="notice">{{ riskNote(run) }}</p>
+    <p v-if="run?.error" :class="run.status === 'succeeded' ? 'warning' : 'error'">{{ run.error }}</p>
   </section>
 </template>

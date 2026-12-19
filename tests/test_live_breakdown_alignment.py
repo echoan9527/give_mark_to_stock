@@ -1,4 +1,6 @@
+import tempfile
 import unittest
+from unittest.mock import patch
 
 import pandas as pd
 
@@ -76,6 +78,119 @@ class LiveBreakdownAlignmentTest(unittest.TestCase):
         self.assertEqual(result["操作建议"], "继续持有")
         self.assertEqual(result["触发原因"], "")
         self.assertEqual(result["近3日破位天数"], 2)
+
+    def test_evaluate_position_shares_exit_config_switches_with_backtest(self):
+        # 5 consecutive weak days on non-weak entry with return <= 10% triggers 转弱持仓退出
+        # unless ENABLE_WEAK_HOLDING_EXIT is False.
+        df = _build_position_df([10.0, 10.1, 10.2, 10.3, 10.4], [9.5, 9.5, 9.5, 9.5, 9.5])
+        scan_date = df.index[-1]
+        market_context = {d: {"regime": "弱"} for d in df.index}
+        pos = {
+            "代码": "601998",
+            "名称": "中信银行",
+            "买入日": df.index[0].strftime("%Y-%m-%d"),
+            "买入价": 10.0,
+            "买入数量": 1000,
+            "信号日市场环境": "强",
+            "备注": "",
+        }
+
+        with patch.dict(bt.CONFIG, {"ENABLE_WEAK_HOLDING_EXIT": True}):
+            res_on = live.evaluate_position(pos, df, scan_date, market_context, {"601998": "中信银行"})
+        with patch.dict(bt.CONFIG, {"ENABLE_WEAK_HOLDING_EXIT": False}):
+            res_off = live.evaluate_position(pos, df, scan_date, market_context, {"601998": "中信银行"})
+
+        self.assertEqual(res_on["触发原因"], "转弱持仓退出")
+        self.assertEqual(res_off["操作建议"], "继续持有")
+        self.assertEqual(res_off["触发原因"], "")
+
+    def test_run_scan_excludes_held_symbols_and_tracks_remaining_slots(self):
+        dates = pd.date_range("2026-06-01", periods=30, freq="B")
+        scan_date = dates[-1]
+
+        def make_candidate_df():
+            closes = [10.0 + i * 0.05 for i in range(30)]
+            return pd.DataFrame(
+                {
+                    "开盘": [c - 0.1 for c in closes],
+                    "最高": [c + 0.1 for c in closes],
+                    "最低": [c - 0.2 for c in closes],
+                    "收盘": closes,
+                    "成交量": [2_000_000] * 30,
+                    "MA5": [c - 0.05 for c in closes],
+                    "MA10": [c - 0.10 for c in closes],
+                    "MA20": [c - 0.15 for c in closes],
+                    "MA60": [c - 0.30 for c in closes],
+                    "MA60_prev5": [c - 0.40 for c in closes],
+                    "MA20_prev5": [c - 0.20 for c in closes],
+                    "RSI14": [60.0] * 30,
+                    "Vol_MA20": [1_000_000] * 30,
+                    "High_20": [c - 0.01 for c in closes],
+                    "Amount_MA20": [100_000_000.0] * 30,
+                },
+                index=dates,
+            )
+
+        market_data = {"601998": make_candidate_df(), "000001": make_candidate_df()}
+        stock_pool = {"601998": "中信银行", "000001": "平安银行"}
+        benchmark = pd.DataFrame(
+            {"收盘": [3000.0] * 30, "MA20": [3200.0] * 30, "MA60": [3300.0] * 30, "MA20_prev5": [3250.0] * 30},
+            index=dates,
+        )
+        positions = pd.DataFrame(
+            [
+                {
+                    "代码": "601998",
+                    "名称": "中信银行",
+                    "买入日": dates[10].strftime("%Y-%m-%d"),
+                    "买入价": 10.5,
+                    "买入数量": 1000,
+                    "信号日市场环境": "弱",
+                    "备注": "",
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with (
+                patch.dict(live.LIVE_CONFIG, {"OUTPUT_ROOT": temp_dir}),
+                patch.object(live, "load_positions", return_value=positions),
+                patch.object(live, "load_live_benchmark", return_value=benchmark),
+                patch.object(
+                    live,
+                    "load_live_market_data",
+                    side_effect=lambda scan_end, stats=None: (
+                        stats.update({"pool_count": 2}) if stats is not None else None,
+                        (market_data, stock_pool),
+                    )[1],
+                ),
+            ):
+                result = live.run_scan(scan_date.strftime("%Y%m%d"), publish=False, run_stamp="test_slots")
+
+        # Weak market max_holdings is 1; holding 601998 ("继续持有") leaves 0 remaining slots,
+        # excludes 601998 from candidates, and marks 000001 as observation-only.
+        self.assertEqual(result.regime_controls["regime"], "弱")
+        self.assertEqual(result.regime_controls["current_holdings"], 1)
+        self.assertEqual(result.regime_controls["scheduled_sells"], 0)
+        self.assertEqual(result.regime_controls["remaining_slots"], 0)
+        self.assertFalse(result.regime_controls["can_open_new_positions"])
+        self.assertEqual(result.signals["代码"].tolist(), ["000001"])
+        self.assertIn("仅观察不开仓", result.signals["执行说明"].iloc[0])
+
+    def test_configure_network_proxy_preserves_linux_and_opt_in_proxy(self):
+        linux_env = {"HTTPS_PROXY": "http://127.0.0.1:7890"}
+        self.assertFalse(bt.configure_network_proxy(platform="linux", environ=linux_env))
+        self.assertEqual(linux_env["HTTPS_PROXY"], "http://127.0.0.1:7890")
+        self.assertNotIn("NO_PROXY", linux_env)
+
+        mac_opt_in = {"HTTPS_PROXY": "http://127.0.0.1:7890", "ALLOW_PROXY": "1"}
+        self.assertFalse(bt.configure_network_proxy(platform="darwin", environ=mac_opt_in))
+        self.assertEqual(mac_opt_in["HTTPS_PROXY"], "http://127.0.0.1:7890")
+
+        mac_default = {"HTTPS_PROXY": "http://127.0.0.1:7890"}
+        self.assertTrue(bt.configure_network_proxy(platform="darwin", environ=mac_default))
+        self.assertNotIn("HTTPS_PROXY", mac_default)
+        self.assertEqual(mac_default["NO_PROXY"], "*")
 
 
 if __name__ == "__main__":

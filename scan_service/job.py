@@ -32,8 +32,9 @@ def parse_day(value):
     return pd.to_datetime(text, format=fmt).date()
 
 
-def validate(result, expected_date=None, min_coverage=0.8):
+def validate(result, expected_date=None, min_coverage=0.8, *, strict_positions=False):
     issues = []
+    warnings = []
     if expected_date is not None and result.signal_date.date() != expected_date:
         issues.append(f"信号日 {result.signal_date.date()}，预期 {expected_date}")
     if expected_date is not None and (result.benchmark_date is None or result.benchmark_date.date() != expected_date):
@@ -42,10 +43,18 @@ def validate(result, expected_date=None, min_coverage=0.8):
         issues.append(f"可用股票覆盖不足: {result.active_count}/{result.pool_count}")
     if result.pool_count == 0 or result.signal_day_count / result.pool_count < min_coverage:
         issues.append(f"信号日股票覆盖不足: {result.signal_day_count}/{result.pool_count}")
-    if not result.sells.empty and (result.sells["操作建议"].isin(["检查行情数据", "检查持仓数据"])).any():
-        issues.append("持仓检查存在无法判断的记录")
+    if not result.sells.empty and "操作建议" in result.sells.columns:
+        bad_sells = result.sells[result.sells["操作建议"].isin(["检查行情数据", "检查持仓数据"])]
+        if not bad_sells.empty:
+            codes = "、".join(str(c) for c in bad_sells.get("代码", []).tolist() if str(c).strip())
+            msg = f"持仓检查存在无法判断的记录（{codes or len(bad_sells)}），请人工核查"
+            if strict_positions:
+                issues.append(msg)
+            else:
+                warnings.append(msg)
     if issues:
         raise ValueError("扫描结果未通过校验：" + "；".join(issues))
+    return warnings
 
 
 def resolve_run_dates(executed, calendar=None, target_date=None, check_calendar=True):
@@ -70,6 +79,7 @@ def run_job(
     check_calendar=True,
     min_coverage=0.8,
     force=False,
+    strict_positions=False,
 ):
     executed = date.fromisoformat(execution_date) if execution_date else now().date()
     db_path = Path(db_path)
@@ -104,8 +114,16 @@ def run_job(
             with log_path.open("w", encoding="utf-8", buffering=1) as log:
                 with redirect_stdout(log), redirect_stderr(log):
                     result = scanner.run_scan(target, publish=False, run_stamp=run_id)
-                    validate(result, expected, min_coverage=min_coverage)
-                    store.publish_run(conn, run_id, now().isoformat(), result)
+                    warnings = validate(
+                        result,
+                        expected,
+                        min_coverage=min_coverage,
+                        strict_positions=strict_positions,
+                    )
+                    warning_text = ("警告：" + "；".join(warnings)) if warnings else None
+                    if warning_text:
+                        print(f"[!] {warning_text}")
+                    store.publish_run(conn, run_id, now().isoformat(), result, warning=warning_text)
                     try:
                         scanner.publish_latest(result.output_paths)
                     except OSError:
@@ -130,6 +148,11 @@ def main():
     parser.add_argument("--no-calendar-check", action="store_true", help="跳过交易日历和结果日期校验，仅用于本地联调")
     parser.add_argument("--min-coverage", type=float, default=0.8, help="发布前最低数据覆盖率")
     parser.add_argument("--force", action="store_true", help="即使该信号日已有成功批次，也强制重跑")
+    parser.add_argument(
+        "--strict-positions",
+        action="store_true",
+        help="持仓无法判断时直接判定整批失败，而不是带警告发布",
+    )
     args = parser.parse_args()
     try:
         run_job(
@@ -139,6 +162,7 @@ def main():
             check_calendar=not args.no_calendar_check,
             min_coverage=args.min_coverage,
             force=args.force,
+            strict_positions=args.strict_positions,
         )
     except Exception as exc:
         print(f"扫描失败：{exc}", file=sys.stderr)

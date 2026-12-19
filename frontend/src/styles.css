@@ -390,7 +390,9 @@ tr:hover td {
 }
 
 .empty,
-.error {
+.error,
+.warning,
+.notice {
   border-radius: 8px;
   margin: 0;
   padding: 14px;
@@ -431,6 +433,21 @@ tr:hover td {
   background: #fee4df;
   border: 1px solid #f4afa4;
   color: #9f2e21;
+}
+
+.warning {
+  background: #fef3c7;
+  border: 1px solid #f5d08a;
+  color: #92400e;
+  margin-top: 10px;
+}
+
+.notice {
+  background: #f3f6fa;
+  border: 1px solid #d8dee6;
+  color: #475569;
+  font-size: 13px;
+  margin-top: 10px;
 }
 
 @media (max-width: 820px) {

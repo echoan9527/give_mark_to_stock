@@ -16,17 +16,22 @@ import pandas as pd
 import ai_back_test_all_stock as bt
 
 
+def _latest_alias_path(filename):
+    latest_dir = os.environ.get("LIVE_LATEST_DIR", "").strip()
+    return os.path.join(latest_dir, filename) if latest_dir else filename
+
+
 LIVE_CONFIG = {
     # None 表示使用今天日期；如果需要回放某个历史交易日，可填 "YYYYMMDD"。
     "SCAN_END_DATE": None,
-    "OUTPUT_ROOT": "live_outputs",
-    "CACHE_DIR": "stock_data_cache_live_main",
+    "OUTPUT_ROOT": os.environ.get("LIVE_OUTPUT_ROOT", "live_outputs"),
+    "CACHE_DIR": os.environ.get("LIVE_CACHE_DIR", "stock_data_cache_live_main"),
     "HISTORY_START": "20210101",
-    "LATEST_CSV_ALIAS": "Today_Buy_Signals_MAIN.csv",
-    "LATEST_HTML_ALIAS": "Today_Buy_Signals_MAIN.html",
-    "POSITION_FILE": "Live_Positions_MAIN.csv",
-    "LATEST_SELL_CSV_ALIAS": "Today_Sell_Check_MAIN.csv",
-    "LATEST_SELL_HTML_ALIAS": "Today_Sell_Check_MAIN.html",
+    "LATEST_CSV_ALIAS": _latest_alias_path("Today_Buy_Signals_MAIN.csv"),
+    "LATEST_HTML_ALIAS": _latest_alias_path("Today_Buy_Signals_MAIN.html"),
+    "POSITION_FILE": os.environ.get("LIVE_POSITION_FILE", "Live_Positions_MAIN.csv"),
+    "LATEST_SELL_CSV_ALIAS": _latest_alias_path("Today_Sell_Check_MAIN.csv"),
+    "LATEST_SELL_HTML_ALIAS": _latest_alias_path("Today_Sell_Check_MAIN.html"),
 
     # 当前冻结候选实盘参数。
     "BUY_SCORE_THRESHOLD": 70,
@@ -372,6 +377,11 @@ def build_live_signal_row(symbol, name, df, scan_date, score, rank_score, market
     stop_loss_ref = close * (1 + LIVE_CONFIG["STOP_LOSS_RATE"])
     trail_profit_ref = close * (1 + bt.CONFIG["TRAIL_PROFIT_TRIGGER"])
 
+    remaining_slots = regime_controls.get("remaining_slots", regime_controls["max_holdings"])
+    execution_note = "下个交易日开盘买；若高于次日最高可买价则放弃；错过开盘后只在错过补买最高价内考虑。"
+    if remaining_slots == 0:
+        execution_note = "【当前持仓已达上限，仅观察不开仓】" + execution_note
+
     return {
         "代码": str(symbol).zfill(6),
         "名称": name,
@@ -386,6 +396,7 @@ def build_live_signal_row(symbol, name, df, scan_date, score, rank_score, market
         "止盈参考价": round(trail_profit_ref, 3),
         "建议单票仓位": regime_controls["position_per_stock"],
         "当前环境最多持仓": regime_controls["max_holdings"],
+        "剩余可开仓数": remaining_slots,
         "RSI14": round(bt.safe_float(row["RSI14"]), 2),
         "量比": round(volume_ratio, 2),
         "20日均成交额": round(bt.safe_float(row.get("Amount_MA20")), 2),
@@ -393,7 +404,7 @@ def build_live_signal_row(symbol, name, df, scan_date, score, rank_score, market
         "距MA60": close / ma60 - 1 if ma60 > 0 else np.nan,
         "突破20日新高": snapshot["信号日突破20日新高"],
         "前5日阳线数": snapshot["信号日前5日阳线数"],
-        "执行说明": "下个交易日开盘买；若高于次日最高可买价则放弃；错过开盘后只在错过补买最高价内考虑。",
+        "执行说明": execution_note,
     }
 
 
@@ -408,6 +419,9 @@ def normalize_position_code(value):
 
 def ensure_position_file():
     position_file = LIVE_CONFIG["POSITION_FILE"]
+    parent_dir = os.path.dirname(position_file)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
     if os.path.exists(position_file):
         try:
             existing = pd.read_csv(position_file)
@@ -478,7 +492,7 @@ def position_value(row, key, default=np.nan):
     return row[key]
 
 
-def evaluate_position(row, df, scan_date, market_context, stock_pool):
+def evaluate_position(row, df, scan_date, market_context, stock_pool, params=None):
     symbol = normalize_position_code(row.get("代码"))
     name = position_value(row, "名称", stock_pool.get(symbol, "未知"))
     buy_date = pd.to_datetime(position_value(row, "买入日", ""))
@@ -547,33 +561,29 @@ def evaluate_position(row, df, scan_date, market_context, stock_pool):
     current_regime = market_context.get(scan_date, {}).get("regime", "")
     weak_days, total_weak_days, max_weak_days = calc_weak_regime_days(market_context, buy_date, scan_date)
     market_value = close * shares
-    stop_loss_line = buy_price * (1 + LIVE_CONFIG["STOP_LOSS_RATE"])
+    exit_params = params or {
+        "STOP_LOSS_RATE": LIVE_CONFIG["STOP_LOSS_RATE"],
+        "MAX_HOLD_DAYS": LIVE_CONFIG["MAX_HOLD_DAYS"],
+        "RSI_OVERSOLD": LIVE_CONFIG["RSI_OVERSOLD"],
+        "TIME_SUNK_TOLERANCE": LIVE_CONFIG["TIME_SUNK_TOLERANCE"],
+    }
+    effective_stop_loss_rate = exit_params["STOP_LOSS_RATE"]
+    if current_regime == "弱" and bt.CONFIG.get("WEAK_STOP_LOSS_RATE") is not None:
+        effective_stop_loss_rate = bt.CONFIG["WEAK_STOP_LOSS_RATE"]
+    stop_loss_line = buy_price * (1 + effective_stop_loss_rate)
     trail_start_line = buy_price * (1 + bt.CONFIG["TRAIL_PROFIT_TRIGGER"])
 
-    sell_reason = ""
-    if return_rate <= LIVE_CONFIG["STOP_LOSS_RATE"]:
-        sell_reason = "绝对止损"
-    elif live_ma20_breakdown(df, scan_date, current_regime):
-        sell_reason = "破位防守"
-    elif (
-        current_regime == "弱"
-        and signal_regime != "弱"
-        and weak_days >= bt.CONFIG["WEAK_HOLDING_EXIT_DAYS"]
-        and return_rate <= bt.CONFIG["WEAK_HOLDING_EXIT_MAX_RETURN"]
-    ):
-        sell_reason = "转弱持仓退出"
-    elif (
-        highest_close >= buy_price * (1 + bt.CONFIG["TRAIL_PROFIT_TRIGGER"])
-        and close <= highest_close * (1 - bt.CONFIG["TRAIL_DRAWDOWN_RATE"])
-    ):
-        sell_reason = "回撤止盈"
-    elif bt.CONFIG["ENABLE_EXCITEMENT_TAKE_PROFIT"] and return_rate > 0.15 and rsi14 > LIVE_CONFIG["RSI_OVERSOLD"]:
-        sell_reason = "亢奋止盈"
-    elif (
-        holding_days >= LIVE_CONFIG["MAX_HOLD_DAYS"]
-        and -LIVE_CONFIG["TIME_SUNK_TOLERANCE"] <= return_rate <= LIVE_CONFIG["TIME_SUNK_TOLERANCE"]
-    ):
-        sell_reason = "沉没止损"
+    sell_reason = bt.evaluate_exit(
+        df,
+        scan_date,
+        buy_price=buy_price,
+        highest_close=highest_close,
+        holding_days=holding_days,
+        regime=current_regime,
+        signal_regime=signal_regime,
+        weak_regime_days=weak_days,
+        params=exit_params,
+    )
 
     recent_break_days = ""
     confirm_days = get_breakdown_confirm_days(current_regime)
@@ -608,11 +618,11 @@ def evaluate_position(row, df, scan_date, market_context, stock_pool):
         "备注": note,
         "操作建议": "明日开盘卖出" if sell_reason else "继续持有",
         "触发原因": sell_reason if sell_reason else "",
-        "参考止损价": round(buy_price * (1 + LIVE_CONFIG["STOP_LOSS_RATE"]), 3),
+        "参考止损价": round(stop_loss_line, 3),
     }
 
 
-def build_sell_check(market_data, stock_pool, scan_date, market_context, positions=None):
+def build_sell_check(market_data, stock_pool, scan_date, market_context, positions=None, params=None):
     if positions is None:
         positions = load_positions()
     rows = []
@@ -621,7 +631,7 @@ def build_sell_check(market_data, stock_pool, scan_date, market_context, positio
         df = market_data.get(symbol)
         if df is None:
             df = load_live_stock_data(symbol, str(pos.get("名称", "")), bt.CONFIG["TEST_END"])
-        rows.append(evaluate_position(pos, df, scan_date, market_context, stock_pool))
+        rows.append(evaluate_position(pos, df, scan_date, market_context, stock_pool, params=params))
 
     sell_df = pd.DataFrame(rows)
     if not sell_df.empty:
@@ -692,8 +702,11 @@ def render_html_report(output_path, signal_df, scan_date, market_state, regime_c
     MA60宽度：{format_pct(market_state.get("ma60_ratio", np.nan))} |
     可用股票数：{stock_count} |
     当前环境最多持仓：{regime_controls["max_holdings"]} |
+    当前持仓：{regime_controls.get("current_holdings", 0)}（拟卖 {regime_controls.get("scheduled_sells", 0)}） |
+    剩余可开仓：{regime_controls.get("remaining_slots", regime_controls["max_holdings"])} |
     建议单票仓位：{format_pct(regime_controls["position_per_stock"])}
   </div>
+  {f'<p class="empty">{html.escape(str(regime_controls["risk_cooldown_note"]))}</p>' if regime_controls.get("risk_cooldown_note") else ""}
   {table_html}
 </body>
 </html>
@@ -786,7 +799,11 @@ def publish_latest(paths):
         (csv_path, html_path, sell_csv_path, sell_html_path),
         ("LATEST_CSV_ALIAS", "LATEST_HTML_ALIAS", "LATEST_SELL_CSV_ALIAS", "LATEST_SELL_HTML_ALIAS"),
     ):
-        shutil.copyfile(source, LIVE_CONFIG[alias])
+        target = LIVE_CONFIG[alias]
+        parent_dir = os.path.dirname(target)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        shutil.copyfile(source, target)
 
 
 def run_scan(target_date, *, publish=True, run_stamp=None):
@@ -826,6 +843,29 @@ def run_scan(target_date, *, publish=True, run_stamp=None):
     )
     market_state = market_context.get(scan_date, {})
 
+    sell_df = build_sell_check(market_data, stock_pool, scan_date, market_context, positions=positions, params=params)
+    held_symbols = (
+        {normalize_position_code(code) for code in positions["代码"] if normalize_position_code(code)}
+        if not positions.empty and "代码" in positions.columns
+        else set()
+    )
+    current_holdings_count = len(held_symbols)
+    scheduled_sell_count = (
+        int((sell_df["操作建议"] == "明日开盘卖出").sum())
+        if not sell_df.empty and "操作建议" in sell_df.columns
+        else 0
+    )
+    effective_holdings_after_sell = max(0, current_holdings_count - scheduled_sell_count)
+    remaining_slots = max(0, regime_controls["max_holdings"] - effective_holdings_after_sell)
+    regime_controls = {
+        **regime_controls,
+        "current_holdings": current_holdings_count,
+        "scheduled_sells": scheduled_sell_count,
+        "remaining_slots": remaining_slots,
+        "can_open_new_positions": bool(regime_controls["allow_new_positions"] and remaining_slots > 0),
+        "risk_cooldown_note": "实盘请人工核对：回测启用连续亏损3笔暂停5日、账户回撤10%暂停10日风控规则",
+    }
+
     print(f"[*] 实际扫描交易日: {scan_date.strftime('%Y-%m-%d')}")
     print(
         f"[*] 市场环境: {regime_controls['regime']} | "
@@ -836,12 +876,18 @@ def run_scan(target_date, *, publish=True, run_stamp=None):
         f"[*] 开仓规则: 允许开仓={regime_controls['allow_new_positions']} | "
         f"门槛={regime_controls['buy_threshold']} | "
         f"最多持仓={regime_controls['max_holdings']} | "
+        f"当前持仓={current_holdings_count}（拟卖{scheduled_sell_count}） | "
+        f"剩余可开仓={remaining_slots} | "
         f"单票仓位={format_pct(regime_controls['position_per_stock'])}"
     )
+    if remaining_slots == 0:
+        print("[!] 当前持仓已达环境上限，剩余可开仓数为 0，以下候选仅供观察，不建议新开仓。")
 
     signals = []
     if regime_controls["allow_new_positions"]:
         for symbol, df in market_data.items():
+            if symbol in held_symbols:
+                continue
             if scan_date not in df.index:
                 continue
             today_k = df.loc[scan_date]
@@ -875,7 +921,6 @@ def run_scan(target_date, *, publish=True, run_stamp=None):
     if not signal_df.empty:
         signal_df.sort_values(by=["买入分数", "排序分", "20日均成交额"], ascending=False, inplace=True)
 
-    sell_df = build_sell_check(market_data, stock_pool, scan_date, market_context, positions=positions)
     output_paths = save_outputs(
         signal_df,
         sell_df,
@@ -954,6 +999,8 @@ def run_live_scanner():
     print(f"▶ 最新卖出HTML: {LIVE_CONFIG['LATEST_SELL_HTML_ALIAS']}")
     print("[!] 纪律提醒：次日开盘高于“次日最高可买价”放弃；错过开盘后高于“错过补买最高价”放弃。")
     print("[!] 卖出提醒：卖出信号按收盘后判断，执行口径为下一交易日开盘卖出。")
+    if result.regime_controls.get("risk_cooldown_note"):
+        print(f"[!] 风控提醒：{result.regime_controls['risk_cooldown_note']}")
 
 
 if __name__ == "__main__":

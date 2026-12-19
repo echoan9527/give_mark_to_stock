@@ -123,7 +123,7 @@ def _normalize_record(row):
     return row
 
 
-def publish_run(conn, run_id, finished_at, result):
+def publish_run(conn, run_id, finished_at, result, *, warning=None):
     with conn:
         for table, frame in (
             ("buy_signals", result.signals),
@@ -138,12 +138,13 @@ def publish_run(conn, run_id, finished_at, result):
                 ),
             )
         conn.execute(
-            """UPDATE scan_runs SET status='succeeded', finished_at=?,
+            """UPDATE scan_runs SET status='succeeded', finished_at=?, error=?,
                signal_date=?, benchmark_date=?, report_dir=?, pool_count=?,
                active_count=?, signal_day_count=?, market_state=?, regime_controls=?,
                params=? WHERE run_id=?""",
             (
                 finished_at,
+                str(warning)[:2000] if warning else None,
                 result.signal_date.strftime("%Y-%m-%d"),
                 result.benchmark_date.strftime("%Y-%m-%d") if result.benchmark_date is not None else None,
                 str(result.output_paths[0]),

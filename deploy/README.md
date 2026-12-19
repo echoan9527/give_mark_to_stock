@@ -4,17 +4,18 @@
 
 - FastAPI 常驻监听 `127.0.0.1:8000`
 - Vue 构建后的静态文件由 Nginx 提供
-- systemd timer 在服务器本地时间周一至周五 `06:30` 触发扫描
+- systemd timer 在服务器本地时间周一至周五 `06:30` 触发扫描，并在 `07:30` 自动补跑一次（若 `06:30` 已成功则自动跳过）
 - 扫描任务内部再次检查交易日历，节假日会跳过
-- Web 请求只读取 SQLite 归档，不触发全量扫描
+- Web 请求只读取 SQLite 归档，不触发全量扫描，并通过 Nginx Basic Auth + HTTPS 保护持仓数据
 
 ## 目录约定
 
 ```text
-/opt/main-board-signal/current/     项目代码
+/opt/main-board-signal/current/     项目代码（不含运行数据，可安全同步覆盖）
 /opt/main-board-signal/venv/        Python 虚拟环境
-/var/lib/main-board-signal/         SQLite、锁文件、扫描日志
+/var/lib/main-board-signal/         SQLite、锁文件、扫描日志、行情缓存、历史批次、持仓文件
 /etc/main-board-signal/env          服务环境变量
+/etc/nginx/.main-board-signal.htpasswd  Nginx Basic Auth 账号密码
 ```
 
 ## 首次安装
@@ -29,7 +30,9 @@ sudo cp deploy/systemd/main-board-signal-api.service /etc/systemd/system/
 sudo cp deploy/systemd/main-board-signal-scan.service /etc/systemd/system/
 sudo cp deploy/systemd/main-board-signal-scan.timer /etc/systemd/system/
 sudo cp deploy/nginx/main-board-signal.conf /etc/nginx/sites-available/main-board-signal.conf
-sudo ln -s /etc/nginx/sites-available/main-board-signal.conf /etc/nginx/sites-enabled/main-board-signal.conf
+sudo ln -sf /etc/nginx/sites-available/main-board-signal.conf /etc/nginx/sites-enabled/main-board-signal.conf
+sudo apt-get install -y apache2-utils
+sudo htpasswd -c /etc/nginx/.main-board-signal.htpasswd your_username
 ```
 
 把项目代码放到 `/opt/main-board-signal/current` 后安装依赖：
@@ -45,7 +48,8 @@ npm ci
 npm run build
 ```
 
-如果服务器需要代理访问行情接口，不要在代码里写死代理，优先写入 `/etc/main-board-signal/env`。
+如果服务器需要代理访问行情接口，不要在代码里写死代理，优先写入 `/etc/main-board-signal/env`（Linux 服务器会自动保留环境变量中的代理配置）。
+生产环境请搭配域名与 Certbot 启用 HTTPS，避免 Basic Auth 凭据明文传输。
 
 ## 启动服务
 
@@ -101,9 +105,9 @@ sudo systemctl restart main-board-signal-api.service
 systemctl list-timers main-board-signal-scan.timer
 ```
 
-备份归档数据库和批次报告：
+备份归档数据库、批次报告和持仓文件（运行数据均在 `/var/lib/main-board-signal`）：
 
 ```bash
-sudo tar -czf main-board-signal-backup.tgz /var/lib/main-board-signal /opt/main-board-signal/current/live_outputs
+sudo tar -czf main-board-signal-backup.tgz --exclude='stock_data_cache_live_main' /var/lib/main-board-signal
 ```
 

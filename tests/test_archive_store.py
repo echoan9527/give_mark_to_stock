@@ -58,6 +58,51 @@ class ArchiveStoreTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate(result, pd.Timestamp("2026-09-23").date())
 
+    def test_validate_returns_warning_for_uncheckable_position_unless_strict(self):
+        result = SimpleNamespace(
+            signal_date=pd.Timestamp("2026-09-23"),
+            benchmark_date=pd.Timestamp("2026-09-23"),
+            pool_count=100,
+            active_count=100,
+            signal_day_count=100,
+            sells=pd.DataFrame([{"代码": "601998", "操作建议": "检查行情数据"}]),
+        )
+
+        warnings = validate(result, pd.Timestamp("2026-09-23").date())
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("601998", warnings[0])
+
+        with self.assertRaises(ValueError):
+            validate(result, pd.Timestamp("2026-09-23").date(), strict_positions=True)
+
+    def test_publish_run_records_optional_warning_on_succeeded_run(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "runs.sqlite3"
+            conn = store.connect(db_path)
+            try:
+                store.begin_run(conn, "run-warn", "2026-09-24", "20260923", "2026-09-24T06:30:00+08:00", "run.log")
+                result = SimpleNamespace(
+                    signal_date=pd.Timestamp("2026-09-23"),
+                    benchmark_date=pd.Timestamp("2026-09-23"),
+                    output_paths=("live_outputs/MAIN_20260923_run-warn", "b.csv", "b.html", "s.csv", "s.html"),
+                    pool_count=100,
+                    active_count=100,
+                    signal_day_count=100,
+                    market_state={"ma20_ratio": 0.3},
+                    regime_controls={"regime": "弱"},
+                    params={"BUY_SCORE_THRESHOLD": 70},
+                    signals=pd.DataFrame(),
+                    sells=pd.DataFrame([{"代码": "601998", "操作建议": "检查行情数据"}]),
+                    positions=pd.DataFrame([{"代码": "601998"}]),
+                )
+                store.publish_run(conn, "run-warn", "2026-09-24T06:40:00+08:00", result, warning="警告：持仓停牌")
+                run = store.get_run(conn, "run-warn")
+            finally:
+                conn.close()
+
+            self.assertEqual(run["status"], "succeeded")
+            self.assertEqual(run["error"], "警告：持仓停牌")
+
     def test_resolve_run_dates_uses_previous_trading_day(self):
         target, expected = resolve_run_dates(
             pd.Timestamp("2026-09-28").date(),

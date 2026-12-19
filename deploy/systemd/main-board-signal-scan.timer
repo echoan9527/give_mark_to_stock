@@ -2,9 +2,10 @@
 Description=Run main board signal scan before market open
 
 [Timer]
-# Runs at 06:30 server local time from Monday to Friday.
-# scan_service.job checks the exchange trading calendar again, so holidays are skipped.
+# Runs at 06:30 and retries at 07:30 server local time from Monday to Friday.
+# scan_service.job checks the exchange trading calendar and skips if signal_date already succeeded.
 OnCalendar=Mon..Fri *-*-* 06:30:00
+OnCalendar=Mon..Fri *-*-* 07:30:00
 Persistent=true
 RandomizedDelaySec=0
 Unit=main-board-signal-scan.service
