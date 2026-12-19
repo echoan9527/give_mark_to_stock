@@ -789,40 +789,56 @@ def is_market_healthy(benchmark_data, current_date):
         return False
     return True
 
-def build_market_context(benchmark_data, market_data):
+def build_market_context(benchmark_data, market_data, start_date=None, end_date=None):
     if not CONFIG["ENABLE_MARKET_REGIME"]:
         return {}
 
     print("[*] 正在预计算市场宽度与环境分级...")
     context = {}
-    all_dates = get_trading_calendar(benchmark_data, market_data, CONFIG["TRAIN_START"], CONFIG["TEST_END"])
+    start = start_date if start_date is not None else CONFIG["TRAIN_START"]
+    end = end_date if end_date is not None else CONFIG["TEST_END"]
+    all_dates = get_trading_calendar(benchmark_data, market_data, start, end)
+    if not all_dates:
+        return context
 
-    for current_date in all_dates:
-        total = above_ma20 = above_ma60 = ma60_up = 0
-        for df in market_data.values():
-            if current_date not in df.index:
-                continue
-            row = df.loc[current_date]
-            total += 1
-            if row["收盘"] > row["MA20"]:
-                above_ma20 += 1
-            if row["收盘"] > row["MA60"]:
-                above_ma60 += 1
-            if row["MA60"] >= row["MA60_prev5"]:
-                ma60_up += 1
+    date_index = pd.DatetimeIndex(all_dates)
+    n_dates = len(all_dates)
+    total_arr = np.zeros(n_dates, dtype=np.int64)
+    above_ma20_arr = np.zeros(n_dates, dtype=np.int64)
+    above_ma60_arr = np.zeros(n_dates, dtype=np.int64)
+    ma60_up_arr = np.zeros(n_dates, dtype=np.int64)
 
-        ma20_ratio = above_ma20 / total if total else 0
-        ma60_ratio = above_ma60 / total if total else 0
-        ma60_up_ratio = ma60_up / total if total else 0
+    for df in market_data.values():
+        if df is None or df.empty:
+            continue
+        idx = date_index.get_indexer(df.index)
+        valid = idx >= 0
+        if not valid.any():
+            continue
+        pos = idx[valid]
+        close = df["收盘"].to_numpy(dtype=float, copy=False)[valid]
+        ma20 = df["MA20"].to_numpy(dtype=float, copy=False)[valid]
+        ma60 = df["MA60"].to_numpy(dtype=float, copy=False)[valid]
+        ma60_prev5 = df["MA60_prev5"].to_numpy(dtype=float, copy=False)[valid]
+        np.add.at(total_arr, pos, 1)
+        np.add.at(above_ma20_arr, pos, (close > ma20).astype(np.int64))
+        np.add.at(above_ma60_arr, pos, (close > ma60).astype(np.int64))
+        np.add.at(ma60_up_arr, pos, (ma60 >= ma60_prev5).astype(np.int64))
+
+    for i, current_date in enumerate(all_dates):
+        total = int(total_arr[i])
+        ma20_ratio = int(above_ma20_arr[i]) / total if total else 0
+        ma60_ratio = int(above_ma60_arr[i]) / total if total else 0
+        ma60_up_ratio = int(ma60_up_arr[i]) / total if total else 0
 
         bench_close_above_ma20 = True
         bench_ma20_up = True
         bench_close_above_ma60 = True
         if benchmark_data is not None and current_date in benchmark_data.index:
             bench = benchmark_data.loc[current_date]
-            bench_close_above_ma20 = bench["收盘"] >= bench["MA20"]
-            bench_ma20_up = bench["MA20"] >= bench["MA20_prev5"]
-            bench_close_above_ma60 = bench["收盘"] >= bench["MA60"]
+            bench_close_above_ma20 = bool(bench["收盘"] >= bench["MA20"])
+            bench_ma20_up = bool(bench["MA20"] >= bench["MA20_prev5"])
+            bench_close_above_ma60 = bool(bench["收盘"] >= bench["MA60"])
 
         bench_ok = bench_close_above_ma20 and (bench_ma20_up or not CONFIG["REQUIRE_BENCH_MA20_UP"])
         strong = (

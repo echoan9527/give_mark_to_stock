@@ -46,6 +46,15 @@ function regime(run: ScanRun | null) {
   return typeof value === 'string' ? value : '-'
 }
 
+function breadthText(run: ScanRun) {
+  const state = run.market_state
+  if (!state) return '-'
+  const ma20 = typeof state.ma20_ratio === 'number' ? `${(state.ma20_ratio * 100).toFixed(1)}%` : '-'
+  const ma60 = typeof state.ma60_ratio === 'number' ? `${(state.ma60_ratio * 100).toFixed(1)}%` : '-'
+  if (ma20 === '-' && ma60 === '-') return '-'
+  return `${ma20} / ${ma60}`
+}
+
 function slotText(run: ScanRun) {
   const controls = run.regime_controls
   if (!controls) return '-'
@@ -87,6 +96,10 @@ function riskNote(run: ScanRun | null) {
       <div>
         <dt>市场环境</dt>
         <dd>{{ regime(run) }}</dd>
+      </div>
+      <div>
+        <dt>MA20 / MA60宽度</dt>
+        <dd>{{ breadthText(run) }}</dd>
       </div>
       <div>
         <dt>来源</dt>

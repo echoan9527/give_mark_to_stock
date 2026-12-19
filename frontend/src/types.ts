@@ -27,4 +27,7 @@ export interface ScanRun {
 export interface LatestResponse {
   result: ScanRun | null
   recent_run: ScanRun | null
+  server_date?: string
+  is_today_execution?: boolean
+  stale_notice?: string | null
 }

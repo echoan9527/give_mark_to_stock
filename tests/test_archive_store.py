@@ -103,6 +103,45 @@ class ArchiveStoreTest(unittest.TestCase):
             self.assertEqual(run["status"], "succeeded")
             self.assertEqual(run["error"], "警告：持仓停牌")
 
+    def test_get_latest_reports_stale_notice_for_past_or_failed_runs(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "runs.sqlite3"
+            conn = store.connect(db_path)
+            try:
+                store.begin_run(conn, "run-ok", "2026-09-24", "20260923", "2026-09-24T06:30:00+08:00", "ok.log")
+                result = SimpleNamespace(
+                    signal_date=pd.Timestamp("2026-09-23"),
+                    benchmark_date=pd.Timestamp("2026-09-23"),
+                    output_paths=("live_outputs/MAIN_20260923_run-ok", "b.csv", "b.html", "s.csv", "s.html"),
+                    pool_count=100,
+                    active_count=100,
+                    signal_day_count=100,
+                    market_state={"ma20_ratio": 0.4},
+                    regime_controls={"regime": "中"},
+                    params={"BUY_SCORE_THRESHOLD": 70},
+                    signals=pd.DataFrame(),
+                    sells=pd.DataFrame(),
+                    positions=pd.DataFrame(),
+                )
+                store.publish_run(conn, "run-ok", "2026-09-24T06:40:00+08:00", result)
+
+                fresh = store.get_latest(conn, today="2026-09-24")
+                self.assertTrue(fresh["is_today_execution"])
+                self.assertIsNone(fresh["stale_notice"])
+
+                past = store.get_latest(conn, today="2026-09-25")
+                self.assertFalse(past["is_today_execution"])
+                self.assertIn("2026-09-24", past["stale_notice"])
+
+                store.begin_run(conn, "run-fail", "2026-09-25", "20260924", "2026-09-25T06:30:00+08:00", "fail.log")
+                store.fail_run(conn, "run-fail", "2026-09-25T06:31:00+08:00", RuntimeError("timeout"))
+                after_fail = store.get_latest(conn, today="2026-09-25")
+                self.assertEqual(after_fail["result"]["run_id"], "run-ok")
+                self.assertEqual(after_fail["recent_run"]["run_id"], "run-fail")
+                self.assertIn("执行失败", after_fail["stale_notice"])
+            finally:
+                conn.close()
+
     def test_resolve_run_dates_uses_previous_trading_day(self):
         target, expected = resolve_run_dates(
             pd.Timestamp("2026-09-28").date(),

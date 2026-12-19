@@ -187,6 +187,47 @@ class LiveCacheIncrementTest(unittest.TestCase):
         self.assertIsNotNone(loaded)
         self.assertEqual(mtime_before, mtime_after)
 
+    def test_load_live_market_data_concurrent_returns_deterministic_sorted_order(self):
+        pool = {"600000": "浦发银行", "000001": "平安银行", "000002": "万科A", "601998": "中信银行"}
+
+        def fake_load(code, name, scan_end):
+            if code == "000002":
+                return None
+            return pd.DataFrame({"收盘": [10.0]})
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with (
+                patch.dict(live.LIVE_CONFIG, {"CACHE_DIR": temp_dir, "FETCH_MAX_WORKERS": 4}),
+                patch.object(live.bt, "get_filtered_market_pool", return_value=pool),
+                patch.object(live, "load_live_stock_data", side_effect=fake_load),
+                patch.object(live, "_warmup_js_runtime"),
+            ):
+                stats = {}
+                market_data, active_pool = live.load_live_market_data("20260928", stats)
+
+        self.assertEqual(stats["pool_count"], 4)
+        self.assertEqual(list(market_data.keys()), ["000001", "600000", "601998"])
+        self.assertEqual(list(active_pool.keys()), ["000001", "600000", "601998"])
+
+    def test_default_http_timeout_injects_and_restores_requests_timeout(self):
+        captured = []
+        original_method = live.requests.Session.request
+
+        def fake_request(self, method, url, **kwargs):
+            captured.append(kwargs.get("timeout"))
+            return "ok"
+
+        with patch.object(live.requests.Session, "request", fake_request):
+            session = live.requests.Session()
+            with live.default_http_timeout(15):
+                session.request("GET", "https://example.com")
+                session.request("GET", "https://example.com", timeout=3)
+            # Restored after context manager exits
+            session.request("GET", "https://example.com")
+
+        self.assertEqual(captured, [15, 3, None])
+        self.assertIs(live.requests.Session.request, original_method)
+
 
 if __name__ == "__main__":
     unittest.main()

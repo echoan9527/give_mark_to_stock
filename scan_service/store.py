@@ -1,8 +1,12 @@
 import json
 import sqlite3
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
 SCHEMA = """
@@ -177,16 +181,52 @@ def get_run(conn, run_id):
     return run
 
 
-def get_latest(conn):
+def _build_stale_notice(result_run, recent_run, server_date):
+    if recent_run is not None and recent_run.get("status") == "running":
+        if result_run is not None:
+            return (
+                f"扫描任务正在运行中，当前展示的是 {result_run['execution_date']} "
+                f"的历史成功结果（信号日 {result_run.get('signal_date') or '-'}）。"
+            )
+        return "扫描任务正在运行中，当前尚无历史成功结果。"
+
+    if (
+        recent_run is not None
+        and recent_run.get("status") == "failed"
+        and (result_run is None or recent_run["run_id"] != result_run["run_id"])
+    ):
+        if result_run is not None:
+            return (
+                f"最近一次扫描（{recent_run['execution_date']}）执行失败，"
+                f"当前展示的是 {result_run['execution_date']} 的最新成功结果"
+                f"（信号日 {result_run.get('signal_date') or '-'}）。"
+            )
+        return f"最近一次扫描（{recent_run['execution_date']}）执行失败，尚无可用成功结果。"
+
+    if result_run is not None and result_run["execution_date"] < server_date:
+        return (
+            f"当前展示的是 {result_run['execution_date']} 的历史归档结果"
+            f"（信号日 {result_run.get('signal_date') or '-'}），今日（{server_date}）尚未产生新的成功批次。"
+        )
+    return None
+
+
+def get_latest(conn, *, today=None):
     latest = conn.execute(
         "SELECT run_id FROM scan_runs WHERE status='succeeded' ORDER BY started_at DESC, run_id DESC LIMIT 1"
     ).fetchone()
     recent = conn.execute(
         "SELECT run_id FROM scan_runs ORDER BY started_at DESC, run_id DESC LIMIT 1"
     ).fetchone()
+    result_run = get_run(conn, latest["run_id"]) if latest else None
+    recent_run = get_run(conn, recent["run_id"]) if recent else None
+    server_date = today or datetime.now(SHANGHAI).date().isoformat()
     return {
-        "result": get_run(conn, latest["run_id"]) if latest else None,
-        "recent_run": get_run(conn, recent["run_id"]) if recent else None,
+        "result": result_run,
+        "recent_run": recent_run,
+        "server_date": server_date,
+        "is_today_execution": bool(result_run and result_run["execution_date"] == server_date),
+        "stale_notice": _build_stale_notice(result_run, recent_run, server_date),
     }
 
 

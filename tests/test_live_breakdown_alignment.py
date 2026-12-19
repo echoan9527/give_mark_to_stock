@@ -192,6 +192,66 @@ class LiveBreakdownAlignmentTest(unittest.TestCase):
         self.assertNotIn("HTTPS_PROXY", mac_default)
         self.assertEqual(mac_default["NO_PROXY"], "*")
 
+    def test_vectorized_build_market_context_matches_expected_breadth_and_window(self):
+        dates = pd.date_range("2026-08-03", periods=4, freq="B")
+        benchmark = pd.DataFrame(
+            {
+                "收盘": [3500.0, 3500.0, 3500.0, 3000.0],
+                "MA20": [3400.0, 3400.0, 3400.0, 3400.0],
+                "MA60": [3300.0, 3300.0, 3300.0, 3300.0],
+                "MA20_prev5": [3350.0, 3350.0, 3350.0, 3450.0],
+            },
+            index=dates,
+        )
+        stock_a = pd.DataFrame(
+            {
+                "收盘": [11.0, 11.0, 9.0, 9.0],
+                "MA20": [10.0, 10.0, 10.0, 10.0],
+                "MA60": [10.0, 10.0, 10.0, 10.0],
+                "MA60_prev5": [9.5, 9.5, 10.5, 10.5],
+            },
+            index=dates,
+        )
+        # Stock B only trades on days 1..3 and has NaN MA60_prev5 on day 1
+        stock_b = pd.DataFrame(
+            {
+                "收盘": [12.0, 12.0, 8.0],
+                "MA20": [10.0, 10.0, 10.0],
+                "MA60": [10.0, 10.0, 10.0],
+                "MA60_prev5": [float("nan"), 9.0, 10.5],
+            },
+            index=dates[1:],
+        )
+
+        ctx = bt.build_market_context(
+            benchmark,
+            {"000001": stock_a, "000002": stock_b},
+            start_date=dates[1],
+            end_date=dates[-1],
+        )
+
+        self.assertEqual(list(ctx.keys()), list(dates[1:]))
+        # Day 1: both stocks above MA20/MA60 -> 1.0; only stock A has MA60 >= MA60_prev5 -> 0.5
+        self.assertAlmostEqual(ctx[dates[1]]["ma20_ratio"], 1.0)
+        self.assertAlmostEqual(ctx[dates[1]]["ma60_ratio"], 1.0)
+        self.assertAlmostEqual(ctx[dates[1]]["ma60_up_ratio"], 0.5)
+        self.assertEqual(ctx[dates[1]]["regime"], "强")
+        # Day 2: stock A below, stock B above -> 0.5 -> neutral
+        self.assertAlmostEqual(ctx[dates[2]]["ma20_ratio"], 0.5)
+        self.assertEqual(ctx[dates[2]]["regime"], "中")
+        # Day 3: benchmark below MA20 & stocks below -> weak
+        self.assertAlmostEqual(ctx[dates[3]]["ma20_ratio"], 0.0)
+        self.assertEqual(ctx[dates[3]]["regime"], "弱")
+
+    def test_resolve_market_context_start_extends_to_earliest_position_buy_date(self):
+        scan_date = pd.Timestamp("2026-09-28")
+        empty_start = live.resolve_market_context_start(pd.DataFrame(), scan_date, lookback_days=90)
+        self.assertEqual(empty_start, pd.Timestamp("2026-06-30"))
+
+        old_positions = pd.DataFrame([{"代码": "601998", "买入日": "2026-01-15"}])
+        extended_start = live.resolve_market_context_start(old_positions, scan_date, lookback_days=90)
+        self.assertEqual(extended_start, pd.Timestamp("2026-01-15"))
+
 
 if __name__ == "__main__":
     unittest.main()

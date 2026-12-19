@@ -98,6 +98,25 @@ function display(column: string, value: unknown) {
   }
   return String(value)
 }
+
+function rowClass(row: Record<string, unknown>) {
+  const action = row['操作建议']
+  if (action === '明日开盘卖出') return 'row-sell'
+  if (action === '检查行情数据' || action === '检查持仓数据') return 'row-warn'
+  return ''
+}
+
+function cellClass(column: string, value: unknown) {
+  if (column === '操作建议') {
+    if (value === '明日开盘卖出') return 'cell-sell'
+    if (value === '检查行情数据' || value === '检查持仓数据') return 'cell-warn'
+  }
+  if (column === '当前盈亏率' && typeof value === 'number' && !Number.isNaN(value)) {
+    if (value > 0) return 'cell-up'
+    if (value < 0) return 'cell-down'
+  }
+  return ''
+}
 </script>
 
 <template>
@@ -120,8 +139,10 @@ function display(column: string, value: unknown) {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="(row, index) in sortedRows" :key="index">
-            <td v-for="column in columns" :key="column">{{ display(column, row[column]) }}</td>
+          <tr v-for="(row, index) in sortedRows" :key="index" :class="rowClass(row)">
+            <td v-for="column in columns" :key="column" :class="cellClass(column, row[column])">
+              {{ display(column, row[column]) }}
+            </td>
           </tr>
         </tbody>
       </table>

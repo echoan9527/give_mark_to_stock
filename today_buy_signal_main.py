@@ -6,12 +6,15 @@ import os
 import time
 import random
 import shutil
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 import html
 
 import numpy as np
 import pandas as pd
+import requests
 
 import ai_back_test_all_stock as bt
 
@@ -49,6 +52,9 @@ LIVE_CONFIG = {
     "CACHE_OVERLAP_BARS": 5,
     "QFQ_PRICE_RTOL": 1e-6,
     "QFQ_PRICE_ATOL": 1e-3,
+    "FETCH_MAX_WORKERS": max(1, int(os.environ.get("LIVE_FETCH_WORKERS", "4"))),
+    "FETCH_REQUEST_TIMEOUT": float(os.environ.get("LIVE_FETCH_TIMEOUT", "20")),
+    "MARKET_CONTEXT_LOOKBACK_DAYS": 90,
 }
 
 POSITION_COLUMNS = [
@@ -284,34 +290,95 @@ def load_live_stock_data(symbol, name, scan_end):
     return combined
 
 
+@contextmanager
+def default_http_timeout(timeout_seconds):
+    """为未显式指定 timeout 的 requests 调用补充默认超时，防止行情拉取永久挂起。"""
+    if timeout_seconds is None or timeout_seconds <= 0:
+        yield
+        return
+    original_request = requests.Session.request
+
+    def _request_with_timeout(self, method, url, **kwargs):
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = timeout_seconds
+        return original_request(self, method, url, **kwargs)
+
+    requests.Session.request = _request_with_timeout
+    try:
+        yield
+    finally:
+        requests.Session.request = original_request
+
+
+def _warmup_js_runtime():
+    """在主线程预热 py_mini_racer 的 V8 初始化，避免多线程并发调用 akshare 时竞争崩溃。"""
+    try:
+        from py_mini_racer import MiniRacer
+
+        MiniRacer().eval("1+1")
+    except Exception:
+        pass
+
+
 def load_live_market_data(scan_end, stats=None):
+    ensure_live_cache_dir()
     pool = bt.get_filtered_market_pool()
     if stats is not None:
         stats["pool_count"] = len(pool)
-    print("[*] 正在加载主板实盘缓存/增量数据...", flush=True)
+    max_workers = max(1, int(LIVE_CONFIG.get("FETCH_MAX_WORKERS", 4)))
+    print(f"[*] 正在加载主板实盘缓存/增量数据（并发数={max_workers}）...", flush=True)
     market_data, active_pool = {}, {}
     skipped = 0
     started_at = time.time()
     last_progress_at = started_at
     progress_every = max(1, int(LIVE_CONFIG.get("PROGRESS_EVERY", 20)))
     progress_interval = max(1, int(LIVE_CONFIG.get("PROGRESS_INTERVAL_SECONDS", 60)))
-    for idx, (code, name) in enumerate(pool.items(), start=1):
+    total_count = len(pool)
+
+    def _log_progress(done_count, code, name):
+        nonlocal last_progress_at
         now = time.time()
-        if idx == 1 or idx % progress_every == 0 or now - last_progress_at >= progress_interval:
-            elapsed = time.time() - started_at
+        if done_count == 1 or done_count % progress_every == 0 or now - last_progress_at >= progress_interval:
+            elapsed = now - started_at
             print(
-                f"    进度 {idx}/{len(pool)} | 当前 {code} {name} | "
+                f"    进度 {done_count}/{total_count} | 当前 {code} {name} | "
                 f"有效 {len(market_data)} | 跳过 {skipped} | 耗时 {elapsed:.0f}s",
                 flush=True,
             )
             last_progress_at = now
 
-        df = load_live_stock_data(code, name, scan_end)
-        if df is None:
-            skipped += 1
-            continue
-        market_data[code] = df
-        active_pool[code] = name
+    if max_workers <= 1 or total_count <= 1:
+        for idx, (code, name) in enumerate(pool.items(), start=1):
+            _log_progress(idx, code, name)
+            df = load_live_stock_data(code, name, scan_end)
+            if df is None:
+                skipped += 1
+                continue
+            market_data[code] = df
+            active_pool[code] = name
+    else:
+        _warmup_js_runtime()
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_map = {
+                executor.submit(load_live_stock_data, code, name, scan_end): (code, name)
+                for code, name in pool.items()
+            }
+            for done_count, future in enumerate(as_completed(future_map), start=1):
+                code, name = future_map[future]
+                try:
+                    df = future.result()
+                except Exception:
+                    df = None
+                if df is None:
+                    skipped += 1
+                else:
+                    market_data[code] = df
+                    active_pool[code] = name
+                _log_progress(done_count, code, name)
+
+        market_data = dict(sorted(market_data.items()))
+        active_pool = dict(sorted(active_pool.items()))
+
     print(f"[*] 实盘可用标的共计 {len(market_data)} 只，过滤/缺失 {skipped} 只。")
     return market_data, active_pool
 
@@ -806,6 +873,16 @@ def publish_latest(paths):
         shutil.copyfile(source, target)
 
 
+def resolve_market_context_start(positions, scan_date, lookback_days=None):
+    days = LIVE_CONFIG.get("MARKET_CONTEXT_LOOKBACK_DAYS", 90) if lookback_days is None else lookback_days
+    start_dt = pd.Timestamp(scan_date) - pd.Timedelta(days=days)
+    if positions is not None and not positions.empty and "买入日" in positions.columns:
+        buy_dates = pd.to_datetime(positions["买入日"], errors="coerce").dropna()
+        if not buy_dates.empty:
+            start_dt = min(start_dt, buy_dates.min())
+    return start_dt
+
+
 def run_scan(target_date, *, publish=True, run_stamp=None):
     scan_end = pd.to_datetime(target_date).strftime("%Y%m%d")
     apply_live_overrides(scan_end)
@@ -822,9 +899,10 @@ def run_scan(target_date, *, publish=True, run_stamp=None):
     print("[*] 股票池: 主板全量；数据口径: 前复权日线。")
 
     positions = load_positions()
-    benchmark_data = load_live_benchmark(scan_end)
-    load_stats = {}
-    market_data, stock_pool = load_live_market_data(scan_end, load_stats)
+    with default_http_timeout(LIVE_CONFIG.get("FETCH_REQUEST_TIMEOUT", 20)):
+        benchmark_data = load_live_benchmark(scan_end)
+        load_stats = {}
+        market_data, stock_pool = load_live_market_data(scan_end, load_stats)
     if not market_data:
         raise RuntimeError("没有可用股票数据，无法生成信号")
 
@@ -832,7 +910,8 @@ def run_scan(target_date, *, publish=True, run_stamp=None):
     if scan_date is None:
         raise RuntimeError("未找到可扫描交易日")
 
-    market_context = bt.build_market_context(benchmark_data, market_data)
+    context_start = resolve_market_context_start(positions, scan_date)
+    market_context = bt.build_market_context(benchmark_data, market_data, start_date=context_start, end_date=scan_date)
     board_profile = bt.get_board_profile("MAIN")
     regime_controls = bt.get_regime_controls(
         market_context,

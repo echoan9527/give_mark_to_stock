@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { fetchLatest } from '../api'
 import type { LatestResponse } from '../types'
 import DataTable from '../components/DataTable.vue'
@@ -9,6 +9,12 @@ const data = ref<LatestResponse | null>(null)
 const loading = ref(true)
 const error = ref('')
 const tab = ref<'buy' | 'sell'>('buy')
+
+const buyCount = computed(() => data.value?.result?.buy_signals?.length || 0)
+const sellChecks = computed(() => data.value?.result?.sell_checks || [])
+const sellAlertCount = computed(
+  () => sellChecks.value.filter((row) => row['操作建议'] === '明日开盘卖出').length
+)
 
 async function load() {
   loading.value = true
@@ -38,12 +44,18 @@ onMounted(load)
     <p v-if="loading" class="empty">正在读取归档结果...</p>
     <p v-else-if="error" class="error">{{ error }}</p>
     <template v-else>
+      <p v-if="data?.stale_notice" class="warning">{{ data.stale_notice }}</p>
       <RunSummary :run="data?.result || null" title="最新成功批次" />
       <RunSummary v-if="data?.recent_run?.run_id !== data?.result?.run_id" :run="data?.recent_run || null" title="最近任务状态" />
 
       <div class="tabs">
-        <button :class="{ active: tab === 'buy' }" type="button" @click="tab = 'buy'">买入候选</button>
-        <button :class="{ active: tab === 'sell' }" type="button" @click="tab = 'sell'">卖出检查</button>
+        <button :class="{ active: tab === 'buy' }" type="button" @click="tab = 'buy'">
+          买入候选 <span class="tab-badge">{{ buyCount }}</span>
+        </button>
+        <button :class="{ active: tab === 'sell' }" type="button" @click="tab = 'sell'">
+          卖出检查 <span class="tab-badge">{{ sellChecks.length }}</span>
+          <span v-if="sellAlertCount > 0" class="tab-badge tab-badge-alert">需卖 {{ sellAlertCount }}</span>
+        </button>
       </div>
 
       <DataTable

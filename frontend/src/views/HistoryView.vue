@@ -15,6 +15,11 @@ const error = ref('')
 const tab = ref<'buy' | 'sell'>('buy')
 
 const selectedRun = computed(() => runs.value.find((run) => run.run_id === selectedRunId.value) || null)
+const buyCount = computed(() => selectedRun.value?.buy_signals?.length || 0)
+const sellChecks = computed(() => selectedRun.value?.sell_checks || [])
+const sellAlertCount = computed(
+  () => sellChecks.value.filter((row) => row['操作建议'] === '明日开盘卖出').length
+)
 
 async function loadDates() {
   loading.value = true
@@ -86,8 +91,13 @@ onMounted(loadDates)
     <template v-else>
       <RunSummary :run="selectedRun" title="批次概要" />
       <div class="tabs">
-        <button :class="{ active: tab === 'buy' }" type="button" @click="tab = 'buy'">买入候选</button>
-        <button :class="{ active: tab === 'sell' }" type="button" @click="tab = 'sell'">卖出检查</button>
+        <button :class="{ active: tab === 'buy' }" type="button" @click="tab = 'buy'">
+          买入候选 <span class="tab-badge">{{ buyCount }}</span>
+        </button>
+        <button :class="{ active: tab === 'sell' }" type="button" @click="tab = 'sell'">
+          卖出检查 <span class="tab-badge">{{ sellChecks.length }}</span>
+          <span v-if="sellAlertCount > 0" class="tab-badge tab-badge-alert">需卖 {{ sellAlertCount }}</span>
+        </button>
       </div>
       <DataTable v-if="tab === 'buy'" :rows="selectedRun?.buy_signals || []" empty-text="该批次没有买入候选。" />
       <DataTable v-else :rows="selectedRun?.sell_checks || []" empty-text="该批次没有卖出检查记录。" />
