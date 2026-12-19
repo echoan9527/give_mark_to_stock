@@ -31,6 +31,16 @@ function pct(active: number | null, total: number | null) {
   return `${((active / total) * 100).toFixed(1)}%`
 }
 
+function coverageText(run: ScanRun) {
+  const active = run.active_count
+  const total = run.pool_count
+  if (active == null && total == null) return '-'
+  if (total == null || total <= 0) {
+    return `${active ?? 0}（总数未知）`
+  }
+  return `${active ?? 0}/${total} · ${pct(active, total)}`
+}
+
 function regime(run: ScanRun | null) {
   const value = run?.regime_controls?.regime
   return typeof value === 'string' ? value : '-'
@@ -67,7 +77,7 @@ function regime(run: ScanRun | null) {
       </div>
       <div>
         <dt>可用覆盖</dt>
-        <dd>{{ run.active_count || 0 }}/{{ run.pool_count || 0 }} · {{ pct(run.active_count, run.pool_count) }}</dd>
+        <dd>{{ coverageText(run) }}</dd>
       </div>
       <div>
         <dt>买入候选</dt>

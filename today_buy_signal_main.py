@@ -7,7 +7,7 @@ import time
 import random
 import shutil
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 import html
 
 import numpy as np
@@ -41,6 +41,9 @@ LIVE_CONFIG = {
 
     "PROGRESS_EVERY": 300,
     "PROGRESS_INTERVAL_SECONDS": 60,
+    "CACHE_OVERLAP_BARS": 5,
+    "QFQ_PRICE_RTOL": 1e-6,
+    "QFQ_PRICE_ATOL": 1e-3,
 }
 
 POSITION_COLUMNS = [
@@ -181,6 +184,37 @@ def fetch_stock_increment(symbol, start_date, end_date):
     )
 
 
+def fetch_stock_daily_with_retry(symbol, start_date, end_date, retries=3):
+    for attempt in range(retries):
+        try:
+            raw = fetch_stock_increment(symbol, start_date, end_date)
+            return normalize_stock_daily(raw)
+        except Exception:
+            if attempt < retries - 1:
+                time.sleep(random.uniform(1.0, 2.5))
+    return None
+
+
+def has_qfq_price_mismatch(cached, fetched, *, rtol=None, atol=None):
+    if cached is None or cached.empty or fetched is None or fetched.empty:
+        return False
+    overlap = cached.index.intersection(fetched.index)
+    if overlap.empty:
+        return False
+
+    rtol = LIVE_CONFIG.get("QFQ_PRICE_RTOL", 1e-6) if rtol is None else rtol
+    atol = LIVE_CONFIG.get("QFQ_PRICE_ATOL", 1e-3) if atol is None else atol
+    for col in ("收盘", "开盘"):
+        if col not in cached.columns or col not in fetched.columns:
+            continue
+        old_vals = pd.to_numeric(cached.loc[overlap, col], errors="coerce").to_numpy(dtype=float)
+        new_vals = pd.to_numeric(fetched.loc[overlap, col], errors="coerce").to_numpy(dtype=float)
+        valid = ~np.isnan(old_vals) & ~np.isnan(new_vals)
+        if valid.any() and not np.allclose(old_vals[valid], new_vals[valid], rtol=rtol, atol=atol):
+            return True
+    return False
+
+
 def load_live_stock_data(symbol, name, scan_end):
     ensure_live_cache_dir()
     prefix = "sh" if symbol.startswith(("60", "68")) else "sz"
@@ -196,39 +230,50 @@ def load_live_stock_data(symbol, name, scan_end):
         except Exception:
             cached = None
 
+    latest_cached = None
     if cached is not None and not cached.empty:
         latest_cached = cached.index[-1]
         if latest_cached >= scan_end_dt:
             return cached if bt.passes_data_quality_filter(cached) else None
-        start_date = (latest_cached + timedelta(days=1)).strftime("%Y%m%d")
+        overlap_bars = max(1, int(LIVE_CONFIG.get("CACHE_OVERLAP_BARS", 5)))
+        overlap_start = cached.index[max(0, len(cached) - overlap_bars)]
+        start_date = overlap_start.strftime("%Y%m%d")
     else:
         start_date = LIVE_CONFIG["HISTORY_START"]
 
-    fetched = None
-    for attempt in range(3):
-        try:
-            raw = fetch_stock_increment(symbol, start_date, scan_end)
-            fetched = normalize_stock_daily(raw)
-            break
-        except Exception:
-            if attempt < 2:
-                time.sleep(random.uniform(1.0, 2.5))
+    fetched = fetch_stock_daily_with_retry(symbol, start_date, scan_end)
 
-    if cached is None:
+    if cached is None or cached.empty:
         combined = fetched
+        if combined is None or combined.empty:
+            return None
     elif fetched is None or fetched.empty:
-        combined = cached
+        return cached if bt.passes_data_quality_filter(cached) else None
+    elif has_qfq_price_mismatch(cached, fetched):
+        print(
+            f"[!] {symbol} {name} 检测到前复权口径变化，执行全量重拉 ({LIVE_CONFIG['HISTORY_START']}~{scan_end})",
+            flush=True,
+        )
+        if start_date == LIVE_CONFIG["HISTORY_START"]:
+            full_fetched = fetched
+        else:
+            full_fetched = fetch_stock_daily_with_retry(symbol, LIVE_CONFIG["HISTORY_START"], scan_end)
+        if full_fetched is None or full_fetched.empty:
+            print(f"[!] {symbol} {name} 前复权全量重拉失败，跳过本轮以防复权错位", flush=True)
+            return None
+        combined = full_fetched
+    elif fetched.index.max() <= latest_cached:
+        return cached if bt.passes_data_quality_filter(cached) else None
     else:
         combined = pd.concat([cached, fetched])
         combined = combined[~combined.index.duplicated(keep="last")].sort_index()
 
-    if combined is None or combined.empty:
-        return None
-
     combined = recalc_stock_indicators(combined)
     if not bt.passes_data_quality_filter(combined):
         return None
-    combined.to_csv(cache_path, encoding="utf-8-sig")
+    tmp_path = f"{cache_path}.tmp"
+    combined.to_csv(tmp_path, encoding="utf-8-sig")
+    os.replace(tmp_path, cache_path)
     if fetched is not None and not fetched.empty:
         time.sleep(random.uniform(0.05, 0.15))
     return combined
@@ -414,12 +459,17 @@ def calc_weak_regime_days(market_context, buy_date, scan_date):
     return consecutive_weak_days, total_weak_days, max_consecutive_weak_days
 
 
-def live_ma20_breakdown(df, scan_date):
+def get_breakdown_confirm_days(regime=None):
     confirm_days = bt.CONFIG.get("BREAKDOWN_CONFIRM_DAYS", 3)
-    history = df.loc[:scan_date].tail(confirm_days)
-    if len(history) < confirm_days:
-        return False
-    return bool((history["收盘"] < history["MA20"]).all())
+    if regime == "强" and bt.CONFIG.get("STRONG_BREAKDOWN_CONFIRM_DAYS") is not None:
+        confirm_days = bt.CONFIG["STRONG_BREAKDOWN_CONFIRM_DAYS"]
+    if regime == "弱" and bt.CONFIG.get("WEAK_BREAKDOWN_CONFIRM_DAYS") is not None:
+        confirm_days = bt.CONFIG["WEAK_BREAKDOWN_CONFIRM_DAYS"]
+    return confirm_days
+
+
+def live_ma20_breakdown(df, scan_date, regime=None):
+    return bt.is_ma20_breakdown(df, scan_date, regime)
 
 
 def position_value(row, key, default=np.nan):
@@ -503,7 +553,7 @@ def evaluate_position(row, df, scan_date, market_context, stock_pool):
     sell_reason = ""
     if return_rate <= LIVE_CONFIG["STOP_LOSS_RATE"]:
         sell_reason = "绝对止损"
-    elif live_ma20_breakdown(df, scan_date):
+    elif live_ma20_breakdown(df, scan_date, current_regime):
         sell_reason = "破位防守"
     elif (
         current_regime == "弱"
@@ -526,9 +576,11 @@ def evaluate_position(row, df, scan_date, market_context, stock_pool):
         sell_reason = "沉没止损"
 
     recent_break_days = ""
-    if len(history) >= bt.CONFIG["BREAKDOWN_CONFIRM_DAYS"]:
-        recent = history.tail(bt.CONFIG["BREAKDOWN_CONFIRM_DAYS"])
-        recent_break_days = int((recent["收盘"] < recent["MA20"]).sum())
+    confirm_days = get_breakdown_confirm_days(current_regime)
+    if confirm_days > 0:
+        recent = df.loc[:scan_date].iloc[:-1].tail(confirm_days)
+        if len(recent) >= confirm_days:
+            recent_break_days = int((recent["收盘"] < recent["MA20"]).sum())
 
     return {
         "代码": symbol,

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pandas as pd
 
 from scan_service import store
-from scan_service.import_outputs import normalize_stock_code, read_csv_or_empty
+from scan_service.import_outputs import import_output_dir, normalize_stock_code, read_csv_or_empty
 from scan_service.job import parse_day, resolve_run_dates, validate
 
 
@@ -105,6 +105,83 @@ class ArchiveStoreTest(unittest.TestCase):
             frame = read_csv_or_empty(path)
 
             self.assertTrue(frame.empty)
+
+    def _write_mock_output_dir(
+        self,
+        base_dir,
+        dir_name,
+        *,
+        regime="弱",
+        ma20="23.73%",
+        ma60="44.49%",
+        stock_count=3007,
+        buy_rows=None,
+        sell_rows=None,
+    ):
+        output_dir = Path(base_dir) / dir_name
+        output_dir.mkdir(parents=True, exist_ok=True)
+        suffix = dir_name[len("MAIN_") :]
+        buy_df = pd.DataFrame(buy_rows or [])
+        sell_df = pd.DataFrame(sell_rows or [])
+        buy_df.to_csv(output_dir / f"Today_Buy_Signals_MAIN_{suffix}.csv", index=False, encoding="utf-8-sig")
+        sell_df.to_csv(output_dir / f"Today_Sell_Check_MAIN_{suffix}.csv", index=False, encoding="utf-8-sig")
+        html = (
+            f'<div class="meta">市场环境：{regime} | MA20宽度：{ma20} | MA60宽度：{ma60} | '
+            f"可用股票数：{stock_count} | 当前环境最多持仓：1 | 建议单票仓位：4.00%</div>"
+        )
+        (output_dir / f"Today_Buy_Signals_MAIN_{suffix}.html").write_text(html, encoding="utf-8")
+        (output_dir / f"Today_Sell_Check_MAIN_{suffix}.html").write_text("<html></html>", encoding="utf-8")
+        return output_dir
+
+    def test_import_valid_output_leaves_unknown_counts_null(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = self._write_mock_output_dir(
+                temp_dir,
+                "MAIN_20260928_20260929_105027",
+                buy_rows=[{"代码": "002879", "名称": "长缆科技", "信号日": "2026-09-28", "买入分数": 86}],
+                sell_rows=[{"代码": "601998", "操作建议": "继续持有"}],
+            )
+            conn = store.connect(Path(temp_dir) / "runs.sqlite3")
+            try:
+                run_id, status = import_output_dir(conn, output_dir)
+                run = store.get_run(conn, run_id)
+            finally:
+                conn.close()
+
+            self.assertEqual(status, "imported")
+            self.assertEqual(run["active_count"], 3007)
+            self.assertIsNone(run["pool_count"])
+            self.assertIsNone(run["signal_day_count"])
+
+    def test_import_rejects_zero_breadth_and_low_stock_count(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            zero_dir = self._write_mock_output_dir(
+                temp_dir,
+                "MAIN_20260924_20260928_172753",
+                ma20="0.00%",
+                ma60="0.00%",
+                stock_count=2967,
+            )
+            tiny_dir = self._write_mock_output_dir(
+                temp_dir,
+                "MAIN_20260923_20260924_173136_c8def776",
+                ma20="25.00%",
+                ma60="40.00%",
+                stock_count=2,
+            )
+            bad_sell_dir = self._write_mock_output_dir(
+                temp_dir,
+                "MAIN_20260928_20260929_111111",
+                sell_rows=[{"代码": "601998", "操作建议": "检查行情数据"}],
+            )
+            conn = store.connect(Path(temp_dir) / "runs.sqlite3")
+            try:
+                for bad_dir in (zero_dir, tiny_dir, bad_sell_dir):
+                    with self.assertRaises(ValueError):
+                        import_output_dir(conn, bad_dir)
+                self.assertEqual(store.get_dates(conn), [])
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":
