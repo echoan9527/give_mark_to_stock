@@ -169,6 +169,28 @@ position_snapshots = Table(
     Column("payload", Text, nullable=False),
 )
 
+users = Table(
+    "users",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("username", String(64), nullable=False, unique=True),
+    Column("password_hash", String(255), nullable=False),
+    Column("display_name", String(64), nullable=False, default=""),
+    Column("is_active", Integer, nullable=False, default=1),
+    Column("created_at", String(40), nullable=False),
+    Column("updated_at", String(40), nullable=False),
+)
+
+user_sessions = Table(
+    "user_sessions",
+    metadata,
+    Column("token_hash", String(64), primary_key=True),
+    Column("user_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    Column("expires_at", String(40), nullable=False),
+    Column("created_at", String(40), nullable=False),
+    Index("idx_user_sessions_user", "user_id"),
+)
+
 
 def resolve_database_url(db=None):
     """解析数据库连接串；支持 MySQL URL、SQLite URL 或兼容旧的 SQLite 文件路径。"""

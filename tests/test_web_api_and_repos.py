@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pandas as pd
 
 import today_buy_signal_main as live
-from scan_service import db, market_repo, position_repo, store
+from scan_service import auth_repo, db, market_repo, position_repo, store
 from web_api import app as api_module
 
 
@@ -211,6 +211,34 @@ class MySQLRepoAndWebApiTest(unittest.TestCase):
             self.assertAlmostEqual(last_pt["ma20_ratio"], 0.5)
             self.assertAlmostEqual(last_pt["ma60_ratio"], 0.5)
             self.assertEqual(last_pt["regime"], "中")
+
+    def test_auth_login_session_change_password_and_guard(self):
+        user = auth_repo.create_or_update_user(self.engine, "admin", "OldPass123", display_name="管理员")
+        self.assertEqual(user["username"], "admin")
+        self.assertIsNone(auth_repo.authenticate_user(self.engine, "admin", "wrong"))
+        self.assertEqual(auth_repo.authenticate_user(self.engine, "admin", "OldPass123")["id"], user["id"])
+
+        token1 = auth_repo.create_session(self.engine, user["id"])
+        token2 = auth_repo.create_session(self.engine, user["id"])
+        self.assertEqual(auth_repo.get_user_by_session(self.engine, token1)["username"], "admin")
+
+        # Change password keeps current session token1 and revokes other session token2
+        auth_repo.change_password(self.engine, user["id"], "OldPass123", "NewPass456", keep_token=token1)
+        self.assertIsNotNone(auth_repo.get_user_by_session(self.engine, token1))
+        self.assertIsNone(auth_repo.get_user_by_session(self.engine, token2))
+        self.assertIsNone(auth_repo.authenticate_user(self.engine, "admin", "OldPass123"))
+        self.assertIsNotNone(auth_repo.authenticate_user(self.engine, "admin", "NewPass456"))
+
+        # Revoke session logs user out
+        auth_repo.revoke_session(self.engine, token1)
+        self.assertIsNone(auth_repo.get_user_by_session(self.engine, token1))
+
+        # require_user rejects unauthenticated requests with 401
+        fake_req = SimpleNamespace(cookies={})
+        with patch.object(api_module, "get_db_engine", return_value=self.engine):
+            with self.assertRaises(api_module.HTTPException) as ctx:
+                api_module.require_user(fake_req)
+            self.assertEqual(ctx.exception.status_code, 401)
 
 
 if __name__ == "__main__":

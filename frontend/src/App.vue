@@ -1,17 +1,76 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { changePassword, logout } from './api'
+import { clearAuthUser, currentUser } from './auth'
+
+const route = useRoute()
+const router = useRouter()
 
 const storageKey = 'main-board-sidebar-collapsed'
 const collapsed = ref(localStorage.getItem(storageKey) === '1')
 const toggleLabel = computed(() => (collapsed.value ? '展开菜单' : '收起菜单'))
+const isPublicPage = computed(() => Boolean(route.meta.public))
 
 watch(collapsed, (value) => {
   localStorage.setItem(storageKey, value ? '1' : '0')
 })
+
+const showPasswordModal = ref(false)
+const oldPassword = ref('')
+const newPassword = ref('')
+const confirmPassword = ref('')
+const pwSaving = ref(false)
+const pwError = ref('')
+const pwSuccess = ref('')
+
+function openPasswordModal() {
+  oldPassword.value = ''
+  newPassword.value = ''
+  confirmPassword.value = ''
+  pwError.value = ''
+  pwSuccess.value = ''
+  showPasswordModal.value = true
+}
+
+async function handleChangePassword() {
+  pwError.value = ''
+  pwSuccess.value = ''
+  if (newPassword.value.length < 6) {
+    pwError.value = '新密码长度至少为 6 位'
+    return
+  }
+  if (newPassword.value !== confirmPassword.value) {
+    pwError.value = '两次输入的新密码不一致'
+    return
+  }
+  pwSaving.value = true
+  try {
+    await changePassword(oldPassword.value, newPassword.value)
+    pwSuccess.value = '密码修改成功！下次登录请使用新密码。'
+    oldPassword.value = ''
+    newPassword.value = ''
+    confirmPassword.value = ''
+  } catch (err) {
+    pwError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    pwSaving.value = false
+  }
+}
+
+async function handleLogout() {
+  try {
+    await logout()
+  } finally {
+    clearAuthUser()
+    await router.replace('/login')
+  }
+}
 </script>
 
 <template>
-  <div class="shell" :class="{ 'sidebar-collapsed': collapsed }">
+  <RouterView v-if="isPublicPage" />
+  <div v-else class="shell" :class="{ 'sidebar-collapsed': collapsed }">
     <aside class="sidebar">
       <div class="sidebar-top">
         <div class="brand">
@@ -46,10 +105,49 @@ watch(collapsed, (value) => {
           <span class="nav-label">持仓管理</span>
         </RouterLink>
       </nav>
+
+      <div v-if="currentUser" class="sidebar-footer">
+        <div class="user-badge" :title="currentUser.username">
+          <span class="user-avatar">{{ currentUser.display_name.slice(0, 1).toUpperCase() }}</span>
+          <span class="user-name">{{ currentUser.display_name }}</span>
+        </div>
+        <div class="user-actions">
+          <button type="button" class="btn-sm" @click="openPasswordModal">改密码</button>
+          <button type="button" class="btn-sm" @click="handleLogout">退出</button>
+        </div>
+      </div>
     </aside>
 
     <main class="content">
       <RouterView />
     </main>
+
+    <div v-if="showPasswordModal" class="modal-backdrop" @click.self="showPasswordModal = false">
+      <div class="modal-card">
+        <div class="summary-head">
+          <h2>修改登录密码</h2>
+          <button type="button" class="btn-sm" @click="showPasswordModal = false">关闭</button>
+        </div>
+        <form class="login-form" @submit.prevent="handleChangePassword">
+          <label>
+            原密码
+            <input v-model="oldPassword" type="password" autocomplete="current-password" required />
+          </label>
+          <label>
+            新密码（至少 6 位）
+            <input v-model="newPassword" type="password" autocomplete="new-password" minlength="6" required />
+          </label>
+          <label>
+            确认新密码
+            <input v-model="confirmPassword" type="password" autocomplete="new-password" minlength="6" required />
+          </label>
+          <p v-if="pwError" class="error">{{ pwError }}</p>
+          <p v-if="pwSuccess" class="notice">{{ pwSuccess }}</p>
+          <button type="submit" class="btn-primary login-submit" :disabled="pwSaving">
+            {{ pwSaving ? '保存中...' : '确认修改' }}
+          </button>
+        </form>
+      </div>
+    </div>
   </div>
 </template>

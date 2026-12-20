@@ -93,3 +93,14 @@ export interface ScanTriggerPayload {
   check_calendar?: boolean
   force?: boolean
 }
+
+export interface AuthUser {
+  id: number
+  username: string
+  display_name: string
+}
+
+export interface AuthStateResponse {
+  authenticated: boolean
+  user: AuthUser | null
+}

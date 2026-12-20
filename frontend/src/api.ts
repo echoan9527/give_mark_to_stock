@@ -1,4 +1,5 @@
 import type {
+  AuthStateResponse,
   BreadthResponse,
   LatestResponse,
   PositionItem,
@@ -9,14 +10,24 @@ import type {
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/+$/, '') || ''
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+let unauthorizedHandler: (() => void) | null = null
+
+export function setUnauthorizedHandler(handler: () => void) {
+  unauthorizedHandler = handler
+}
+
+async function request<T>(path: string, init?: RequestInit, options?: { skipAuthRedirect?: boolean }): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
+    credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
       ...(init?.headers || {})
     },
     ...init
   })
+  if (response.status === 401 && !options?.skipAuthRedirect && unauthorizedHandler) {
+    unauthorizedHandler()
+  }
   if (!response.ok) {
     let detail = `请求失败：${response.status}`
     try {
@@ -30,6 +41,32 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new Error(detail)
   }
   return response.json() as Promise<T>
+}
+
+export function fetchAuthMe() {
+  return request<AuthStateResponse>('/api/v1/auth/me', undefined, { skipAuthRedirect: true })
+}
+
+export function login(username: string, password: string) {
+  return request<AuthStateResponse>(
+    '/api/v1/auth/login',
+    {
+      method: 'POST',
+      body: JSON.stringify({ username, password })
+    },
+    { skipAuthRedirect: true }
+  )
+}
+
+export function logout() {
+  return request<{ authenticated: boolean }>('/api/v1/auth/logout', { method: 'POST' }, { skipAuthRedirect: true })
+}
+
+export function changePassword(oldPassword: string, newPassword: string) {
+  return request<{ updated: boolean }>('/api/v1/auth/change-password', {
+    method: 'POST',
+    body: JSON.stringify({ old_password: oldPassword, new_password: newPassword })
+  })
 }
 
 export function fetchLatest() {
