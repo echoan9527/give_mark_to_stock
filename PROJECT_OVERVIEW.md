@@ -39,7 +39,6 @@ AkShare / 新浪前复权日线
 - **`scan_service/position_repo.py`**：实盘持仓表（`positions`）增删改查、自动补全股票名称及扫描输入转换。
 - **`scan_service/store.py`**：扫描批次（`scan_runs`）、实时进度更新、买卖结果（`buy_signals` / `sell_checks`）、持仓快照（`position_snapshots`）与 CSV 流式导出。
 - **`scan_service/job.py`**：独立扫描任务入口（`python -m scan_service.job`），供网页手动触发和定时器共用。
-- **`scan_service/import_outputs.py`**：旧版 `live_outputs/` 历史批次校验导入工具。
 
 ### 3. Web 后端接口（`web_api/`）
 
@@ -78,19 +77,9 @@ AkShare / 新浪前复权日线
 ### 7. 项目文档
 
 - **`LIVE_STRATEGY_FREEZE.md`**：当前候选实盘策略冻结说明（固定参数、市场分级、退出规则、风控冷却与执行纪律）。
-- **`WEB_MIGRATION_PLAN.md`**：主板实盘扫描 Web 化改造方案与边界约定。
 - **`BACKTEST_REFACTOR_PLAN.md`**：回测引擎后续重构规划（成交可行性、涨跌停约束、滚动验证等）。
 - **`SERVER_DEPLOY_UBUNTU_SEOUL.md`**：Ubuntu 22.04 云服务器从零部署与维护完整教程。
-- **`.gitignore`**：忽略运行数据、行情缓存、前端构建产物等文件。
-
-### 8. 运行数据与本地缓存（默认不入 Git）
-
-- **`Live_Positions_MAIN.csv`**：当前实盘持仓文件（标准英文逗号分隔 CSV，包含 `代码`、`名称`、`买入日`、`买入价`、`买入数量`、`当前收盘`、`持仓市值`、`止损线`、`止盈启动线`、`信号日市场环境`、`备注`）。
-- **`Today_Buy_Signals_MAIN.{csv,html}` & `Today_Sell_Check_MAIN.{csv,html}`**：本地最新一次成功扫描的结果别名，每次成功运行后覆盖。
-- **`live_outputs/`**：按批次归档的历史报告目录（`MAIN_YYYYMMDD_YYYYMMDD_HHMMSS/`）。
-- **`data/`**：本地归档运行目录，包含 `scan_runs.sqlite3`（SQLite 数据库及 WAL 文件）、`scan_runs.lock`（任务互斥锁）和 `logs/`（扫描日志）。
-- **`stock_data_cache_live_main/`**：主板实盘日线行情缓存目录（约 3,000+ 只股票 CSV 与 `sh000300_benchmark.csv`，项目体积最大的目录）。
-- **`stock_data_cache_main/`**：主板回测专用缓存目录（现已改为按需惰性创建，平时若为空可删除）。
+- **`.gitignore`**：忽略 `.env`、本地缓存、前端构建产物等文件。
 
 ## 常用运行方式
 
