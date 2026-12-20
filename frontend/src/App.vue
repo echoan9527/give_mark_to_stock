@@ -22,20 +22,28 @@ const newPassword = ref('')
 const confirmPassword = ref('')
 const pwSaving = ref(false)
 const pwError = ref('')
-const pwSuccess = ref('')
+const toastMessage = ref('')
+let toastTimer: number | null = null
+
+function showToast(message: string) {
+  toastMessage.value = message
+  if (toastTimer !== null) window.clearTimeout(toastTimer)
+  toastTimer = window.setTimeout(() => {
+    toastMessage.value = ''
+    toastTimer = null
+  }, 3000)
+}
 
 function openPasswordModal() {
   oldPassword.value = ''
   newPassword.value = ''
   confirmPassword.value = ''
   pwError.value = ''
-  pwSuccess.value = ''
   showPasswordModal.value = true
 }
 
 async function handleChangePassword() {
   pwError.value = ''
-  pwSuccess.value = ''
   if (newPassword.value.length < 6) {
     pwError.value = '新密码长度至少为 6 位'
     return
@@ -47,10 +55,11 @@ async function handleChangePassword() {
   pwSaving.value = true
   try {
     await changePassword(oldPassword.value, newPassword.value)
-    pwSuccess.value = '密码修改成功！下次登录请使用新密码。'
     oldPassword.value = ''
     newPassword.value = ''
     confirmPassword.value = ''
+    showPasswordModal.value = false
+    showToast('密码修改成功，下次登录请使用新密码')
   } catch (err) {
     pwError.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -142,12 +151,13 @@ async function handleLogout() {
             <input v-model="confirmPassword" type="password" autocomplete="new-password" minlength="6" required />
           </label>
           <p v-if="pwError" class="error">{{ pwError }}</p>
-          <p v-if="pwSuccess" class="notice">{{ pwSuccess }}</p>
           <button type="submit" class="btn-primary login-submit" :disabled="pwSaving">
             {{ pwSaving ? '保存中...' : '确认修改' }}
           </button>
         </form>
       </div>
     </div>
+
+    <div v-if="toastMessage" class="toast-banner" role="status">{{ toastMessage }}</div>
   </div>
 </template>
