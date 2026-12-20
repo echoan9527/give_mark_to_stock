@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { fetchMarketBreadth } from '../api'
 import type { BreadthPoint } from '../types'
 
@@ -8,16 +8,19 @@ const series = ref<BreadthPoint[]>([])
 const loading = ref(true)
 const error = ref('')
 const hoveredIndex = ref<number | null>(null)
+const wrapRef = ref<HTMLDivElement | null>(null)
+const chartWidth = ref(960)
 
-const WIDTH = 820
 const HEIGHT = 220
-const PAD = { top: 18, right: 20, bottom: 28, left: 44 }
-const INNER_W = WIDTH - PAD.left - PAD.right
+const PAD = { top: 18, right: 24, bottom: 28, left: 46 }
+const innerWidth = computed(() => Math.max(200, chartWidth.value - PAD.left - PAD.right))
 const INNER_H = HEIGHT - PAD.top - PAD.bottom
 
+let resizeObserver: ResizeObserver | null = null
+
 function xAt(index: number, count: number) {
-  if (count <= 1) return PAD.left + INNER_W / 2
-  return PAD.left + (index / (count - 1)) * INNER_W
+  if (count <= 1) return PAD.left + innerWidth.value / 2
+  return PAD.left + (index / (count - 1)) * innerWidth.value
 }
 
 function yAt(ratio: number) {
@@ -75,8 +78,8 @@ function onSvgMove(event: MouseEvent) {
   if (!n) return
   const svg = event.currentTarget as SVGSVGElement
   const rect = svg.getBoundingClientRect()
-  const relX = ((event.clientX - rect.left) / rect.width) * WIDTH
-  const ratio = (relX - PAD.left) / INNER_W
+  const relX = ((event.clientX - rect.left) / rect.width) * chartWidth.value
+  const ratio = (relX - PAD.left) / innerWidth.value
   const idx = Math.round(Math.max(0, Math.min(1, ratio)) * (n - 1))
   hoveredIndex.value = idx
 }
@@ -110,7 +113,27 @@ function selectDays(next: 30 | 60 | 90) {
 
 defineExpose({ reload: load })
 
-onMounted(load)
+function syncWidth() {
+  if (!wrapRef.value) return
+  const measured = Math.floor(wrapRef.value.clientWidth)
+  if (measured > 0) {
+    chartWidth.value = Math.max(520, measured)
+  }
+}
+
+onMounted(() => {
+  syncWidth()
+  if (typeof ResizeObserver !== 'undefined' && wrapRef.value) {
+    resizeObserver = new ResizeObserver(syncWidth)
+    resizeObserver.observe(wrapRef.value)
+  }
+  load()
+})
+
+onUnmounted(() => {
+  resizeObserver?.disconnect()
+  resizeObserver = null
+})
 </script>
 
 <template>
@@ -143,12 +166,14 @@ onMounted(load)
       </div>
     </div>
 
-    <p v-if="loading && !series.length" class="empty">正在计算市场宽度走势...</p>
-    <p v-else-if="error && !series.length" class="error">{{ error }}</p>
-    <p v-else-if="!series.length" class="empty">暂无历史日线数据，完成一次全量扫描后将自动展示走势图。</p>
-    <div v-else class="chart-wrap" :class="{ 'is-loading': loading }">
+    <div ref="wrapRef" class="chart-wrap" :class="{ 'is-loading': loading }">
+      <p v-if="loading && !series.length" class="empty">正在计算市场宽度走势...</p>
+      <p v-else-if="error && !series.length" class="error">{{ error }}</p>
+      <p v-else-if="!series.length" class="empty">暂无历史日线数据，完成一次全量扫描后将自动展示走势图。</p>
       <svg
-        :viewBox="`0 0 ${WIDTH} ${HEIGHT}`"
+        v-else
+        :viewBox="`0 0 ${chartWidth} ${HEIGHT}`"
+        :height="HEIGHT"
         class="breadth-svg"
         @mousemove="onSvgMove"
         @mouseleave="onSvgLeave"
@@ -157,7 +182,7 @@ onMounted(load)
         <g v-for="tick in [0, 0.25, 0.5, 0.75, 1]" :key="tick">
           <line
             :x1="PAD.left"
-            :x2="WIDTH - PAD.right"
+            :x2="chartWidth - PAD.right"
             :y1="yAt(tick)"
             :y2="yAt(tick)"
             class="grid-line"
@@ -170,23 +195,23 @@ onMounted(load)
         <!-- Strong 55% & Neutral 35% threshold reference lines -->
         <line
           :x1="PAD.left"
-          :x2="WIDTH - PAD.right"
+          :x2="chartWidth - PAD.right"
           :y1="yAt(0.55)"
           :y2="yAt(0.55)"
           class="threshold-strong"
         />
-        <text :x="WIDTH - PAD.right - 2" :y="yAt(0.55) - 4" class="threshold-label-strong" text-anchor="end">
+        <text :x="chartWidth - PAD.right - 2" :y="yAt(0.55) - 4" class="threshold-label-strong" text-anchor="end">
           强市线 55%
         </text>
 
         <line
           :x1="PAD.left"
-          :x2="WIDTH - PAD.right"
+          :x2="chartWidth - PAD.right"
           :y1="yAt(0.35)"
           :y2="yAt(0.35)"
           class="threshold-neutral"
         />
-        <text :x="WIDTH - PAD.right - 2" :y="yAt(0.35) - 4" class="threshold-label-neutral" text-anchor="end">
+        <text :x="chartWidth - PAD.right - 2" :y="yAt(0.35) - 4" class="threshold-label-neutral" text-anchor="end">
           中性线 35%
         </text>
 

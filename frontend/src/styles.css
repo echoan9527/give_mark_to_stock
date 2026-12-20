@@ -800,8 +800,7 @@ tr:hover td {
 .breadth-svg {
   width: 100%;
   min-width: 520px;
-  max-height: 220px;
-  height: auto;
+  height: 220px;
   display: block;
 }
 
