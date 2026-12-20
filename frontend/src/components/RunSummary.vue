@@ -1,11 +1,33 @@
 <script setup lang="ts">
+import { computed, ref, watch } from 'vue'
 import type { ScanRun } from '../types'
 import { formatDateTime } from '../format'
 
-defineProps<{
+const props = defineProps<{
   run: ScanRun | null
   title: string
+  storageKey?: string
 }>()
+
+const prefKey = computed(() => `main-board-summary-collapsed:${props.storageKey || props.title}`)
+
+function loadCollapsed() {
+  try {
+    return localStorage.getItem(prefKey.value) === '1'
+  } catch {
+    return false
+  }
+}
+
+const collapsed = ref(loadCollapsed())
+
+watch(collapsed, (val) => {
+  try {
+    localStorage.setItem(prefKey.value, val ? '1' : '0')
+  } catch {
+    // ignore storage errors
+  }
+})
 
 function statusText(status: string | undefined) {
   const names: Record<string, string> = {
@@ -78,53 +100,77 @@ function riskNote(run: ScanRun | null) {
 <template>
   <section class="summary">
     <div class="summary-head">
-      <h2>{{ title }}</h2>
-      <span class="status" :class="run?.status">{{ statusText(run?.status) }}</span>
+      <div class="summary-title-group">
+        <h2>{{ title }}</h2>
+        <span v-if="collapsed && run" class="summary-brief">
+          信号日 {{ run.signal_date || '-' }}
+          · {{ regime(run) }}市
+          · 宽度 {{ breadthText(run) }}
+          · 剩余 {{ slotText(run) }}
+          · 候选 {{ run.buy_signals?.length || 0 }}
+        </span>
+      </div>
+      <div class="summary-head-right">
+        <span class="status" :class="run?.status">{{ statusText(run?.status) }}</span>
+        <button
+          v-if="run"
+          type="button"
+          class="btn-sm summary-toggle"
+          :aria-expanded="!collapsed"
+          @click="collapsed = !collapsed"
+        >
+          {{ collapsed ? '展开 ▾' : '收起 ▴' }}
+        </button>
+      </div>
     </div>
+
     <div v-if="!run" class="empty">暂无归档批次。</div>
-    <dl v-else class="metrics">
-      <div>
-        <dt>执行日</dt>
-        <dd>{{ run.execution_date }}</dd>
-      </div>
-      <div>
-        <dt>批次时间</dt>
-        <dd>{{ formatDateTime(run.started_at) }}</dd>
-      </div>
-      <div>
-        <dt>信号日</dt>
-        <dd>{{ run.signal_date || '-' }}</dd>
-      </div>
-      <div>
-        <dt>市场环境</dt>
-        <dd>{{ regime(run) }}</dd>
-      </div>
-      <div>
-        <dt>MA20 / MA60宽度</dt>
-        <dd>{{ breadthText(run) }}</dd>
-      </div>
-      <div>
-        <dt>来源</dt>
-        <dd>{{ sourceText(run.source) }}</dd>
-      </div>
-      <div>
-        <dt>可用覆盖</dt>
-        <dd>{{ coverageText(run) }}</dd>
-      </div>
-      <div>
-        <dt>剩余可开仓</dt>
-        <dd>{{ slotText(run) }}</dd>
-      </div>
-      <div>
-        <dt>买入候选</dt>
-        <dd>{{ run.buy_signals?.length || 0 }}</dd>
-      </div>
-      <div>
-        <dt>卖出检查</dt>
-        <dd>{{ run.sell_checks?.length || 0 }}</dd>
-      </div>
-    </dl>
-    <p v-if="riskNote(run)" class="notice">{{ riskNote(run) }}</p>
+    <template v-else-if="!collapsed">
+      <dl class="metrics">
+        <div>
+          <dt>执行日</dt>
+          <dd :title="run.execution_date">{{ run.execution_date }}</dd>
+        </div>
+        <div>
+          <dt>批次时间</dt>
+          <dd :title="formatDateTime(run.started_at)">{{ formatDateTime(run.started_at) }}</dd>
+        </div>
+        <div>
+          <dt>信号日</dt>
+          <dd :title="run.signal_date || '-'">{{ run.signal_date || '-' }}</dd>
+        </div>
+        <div>
+          <dt>市场环境</dt>
+          <dd>{{ regime(run) }}</dd>
+        </div>
+        <div>
+          <dt>MA20 / MA60宽度</dt>
+          <dd :title="breadthText(run)">{{ breadthText(run) }}</dd>
+        </div>
+        <div>
+          <dt>来源</dt>
+          <dd>{{ sourceText(run.source) }}</dd>
+        </div>
+        <div>
+          <dt>可用覆盖</dt>
+          <dd :title="coverageText(run)">{{ coverageText(run) }}</dd>
+        </div>
+        <div>
+          <dt>剩余可开仓</dt>
+          <dd :title="slotText(run)">{{ slotText(run) }}</dd>
+        </div>
+        <div>
+          <dt>买入候选</dt>
+          <dd>{{ run.buy_signals?.length || 0 }}</dd>
+        </div>
+        <div>
+          <dt>卖出检查</dt>
+          <dd>{{ run.sell_checks?.length || 0 }}</dd>
+        </div>
+      </dl>
+      <p v-if="riskNote(run)" class="notice">{{ riskNote(run) }}</p>
+    </template>
+
     <p v-if="run?.error" :class="run.status === 'succeeded' ? 'warning' : 'error'">{{ run.error }}</p>
   </section>
 </template>

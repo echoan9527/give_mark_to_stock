@@ -233,7 +233,7 @@ button:hover {
 
 .metrics {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
   gap: 8px;
   margin: 10px 0 0;
 }
@@ -242,7 +242,7 @@ button:hover {
   border-left: 3px solid #d69f38;
   background: #fafbfc;
   min-width: 0;
-  padding: 8px;
+  padding: 8px 10px;
 }
 
 .metrics dt {
@@ -252,7 +252,7 @@ button:hover {
 
 .metrics dd {
   margin: 3px 0 0;
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 700;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -870,6 +870,33 @@ tr:hover td {
   fill: #4f46e5;
   stroke: #ffffff;
   stroke-width: 1.5;
+}
+
+.summary-title-group {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.summary-brief {
+  font-size: 13px;
+  color: #475569;
+  font-weight: 500;
+}
+
+.summary-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.summary-toggle {
+  min-height: 28px;
+  padding: 0 10px;
+  color: #475569;
 }
 
 @media (max-width: 820px) {
