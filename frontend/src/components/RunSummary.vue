@@ -20,6 +20,8 @@ function statusText(status: string | undefined) {
 function sourceText(source: string | null | undefined) {
   const names: Record<string, string> = {
     scheduled_scan: '定时扫描',
+    web_manual: '网页触发',
+    cli_scan: '命令行扫描',
     imported_outputs: '历史导入',
     scan: '扫描任务'
   }

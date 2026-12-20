@@ -41,6 +41,10 @@ watch(collapsed, (value) => {
           <span class="nav-short">史</span>
           <span class="nav-label">历史归档</span>
         </RouterLink>
+        <RouterLink to="/positions">
+          <span class="nav-short">仓</span>
+          <span class="nav-label">持仓管理</span>
+        </RouterLink>
       </nav>
     </aside>
 

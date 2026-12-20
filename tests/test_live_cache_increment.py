@@ -190,7 +190,7 @@ class LiveCacheIncrementTest(unittest.TestCase):
     def test_load_live_market_data_concurrent_returns_deterministic_sorted_order(self):
         pool = {"600000": "浦发银行", "000001": "平安银行", "000002": "万科A", "601998": "中信银行"}
 
-        def fake_load(code, name, scan_end):
+        def fake_load(code, name, scan_end, **_kwargs):
             if code == "000002":
                 return None
             return pd.DataFrame({"收盘": [10.0]})

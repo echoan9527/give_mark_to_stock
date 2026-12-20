@@ -159,7 +159,7 @@ class LiveBreakdownAlignmentTest(unittest.TestCase):
                 patch.object(
                     live,
                     "load_live_market_data",
-                    side_effect=lambda scan_end, stats=None: (
+                    side_effect=lambda scan_end, stats=None, **_kwargs: (
                         stats.update({"pool_count": 2}) if stats is not None else None,
                         (market_data, stock_pool),
                     )[1],

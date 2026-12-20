@@ -124,7 +124,7 @@ def import_output_dir(conn, output_dir, replace=False, *, min_active_stocks=DEFA
 
     signal_yyyymmdd, stamp = match.groups()
     run_id = f"import_{stamp}"
-    exists = conn.execute("SELECT 1 FROM scan_runs WHERE run_id=?", (run_id,)).fetchone() is not None
+    exists = store.run_exists(conn, run_id)
     if exists and not replace:
         return run_id, "skipped"
 
@@ -142,10 +142,7 @@ def import_output_dir(conn, output_dir, replace=False, *, min_active_stocks=DEFA
     )
 
     if exists and replace:
-        with conn:
-            for table in ("buy_signals", "sell_checks", "position_snapshots"):
-                conn.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
-            conn.execute("DELETE FROM scan_runs WHERE run_id=?", (run_id,))
+        store.delete_run(conn, run_id)
 
     started_at = datetime.strptime(stamp[:15], "%Y%m%d_%H%M%S").replace(tzinfo=SHANGHAI).isoformat()
     execution_date = started_at[:10]
@@ -175,9 +172,9 @@ def import_output_dir(conn, output_dir, replace=False, *, min_active_stocks=DEFA
 
 
 def main():
-    parser = argparse.ArgumentParser(description="导入已有 live_outputs 批次到 SQLite")
+    parser = argparse.ArgumentParser(description="导入已有 live_outputs 批次到数据库")
     parser.add_argument("paths", nargs="*", default=["live_outputs"], help="输出目录或 live_outputs 根目录")
-    parser.add_argument("--db", default="data/scan_runs.sqlite3")
+    parser.add_argument("--db", default=None, help="数据库连接串（默认读取 DATABASE_URL）")
     parser.add_argument("--replace", action="store_true")
     parser.add_argument(
         "--min-active-stocks",
@@ -187,24 +184,21 @@ def main():
     )
     args = parser.parse_args()
 
-    conn = store.connect(args.db)
-    try:
-        for raw_path in args.paths:
-            path = Path(raw_path)
-            dirs = sorted(p for p in path.iterdir() if p.is_dir()) if path.name == "live_outputs" else [path]
-            for output_dir in dirs:
-                try:
-                    run_id, status = import_output_dir(
-                        conn,
-                        output_dir,
-                        replace=args.replace,
-                        min_active_stocks=args.min_active_stocks,
-                    )
-                    print(f"{status}: {run_id} <- {output_dir}")
-                except Exception as exc:
-                    print(f"skip: {output_dir} | {exc}", file=sys.stderr)
-    finally:
-        conn.close()
+    engine = store.connect(args.db)
+    for raw_path in args.paths:
+        path = Path(raw_path)
+        dirs = sorted(p for p in path.iterdir() if p.is_dir()) if path.name == "live_outputs" else [path]
+        for output_dir in dirs:
+            try:
+                run_id, status = import_output_dir(
+                    engine,
+                    output_dir,
+                    replace=args.replace,
+                    min_active_stocks=args.min_active_stocks,
+                )
+                print(f"{status}: {run_id} <- {output_dir}")
+            except Exception as exc:
+                print(f"skip: {output_dir} | {exc}", file=sys.stderr)
 
 
 if __name__ == "__main__":

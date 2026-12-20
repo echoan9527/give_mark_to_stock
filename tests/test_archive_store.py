@@ -98,7 +98,7 @@ class ArchiveStoreTest(unittest.TestCase):
                 store.publish_run(conn, "run-warn", "2026-09-24T06:40:00+08:00", result, warning="警告：持仓停牌")
                 run = store.get_run(conn, "run-warn")
             finally:
-                conn.close()
+                conn.dispose()
 
             self.assertEqual(run["status"], "succeeded")
             self.assertEqual(run["error"], "警告：持仓停牌")
@@ -140,7 +140,7 @@ class ArchiveStoreTest(unittest.TestCase):
                 self.assertEqual(after_fail["recent_run"]["run_id"], "run-fail")
                 self.assertIn("执行失败", after_fail["stale_notice"])
             finally:
-                conn.close()
+                conn.dispose()
 
     def test_resolve_run_dates_uses_previous_trading_day(self):
         target, expected = resolve_run_dates(
@@ -230,7 +230,7 @@ class ArchiveStoreTest(unittest.TestCase):
                 run_id, status = import_output_dir(conn, output_dir)
                 run = store.get_run(conn, run_id)
             finally:
-                conn.close()
+                conn.dispose()
 
             self.assertEqual(status, "imported")
             self.assertEqual(run["active_count"], 3007)
@@ -265,7 +265,7 @@ class ArchiveStoreTest(unittest.TestCase):
                         import_output_dir(conn, bad_dir)
                 self.assertEqual(store.get_dates(conn), [])
             finally:
-                conn.close()
+                conn.dispose()
 
 
 if __name__ == "__main__":

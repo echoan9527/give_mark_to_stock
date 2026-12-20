@@ -1,3 +1,6 @@
-# Use the existing environment's pandas/akshare/numpy for the scanner.
+# Backend API + MySQL storage dependencies
 fastapi>=0.110,<1
 uvicorn>=0.29,<1
+sqlalchemy>=2.0,<3
+pymysql>=1.1,<2
+cryptography>=42

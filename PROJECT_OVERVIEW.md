@@ -9,12 +9,13 @@
 ```text
 AkShare / 新浪前复权日线
     -> today_buy_signal_main.py（并发增量更新 + 前复权重叠校验，复用 ai_back_test_all_stock.py 策略与退出规则）
-       -> 本地模式：输出 live_outputs/ 批次报告 + 根目录 Today_* 别名
-       -> 服务模式：scan_service/job.py（交易日历校验、互斥锁、覆盖率校验、持仓警告）
-          -> SQLite（scan_runs / buy_signals / sell_checks / position_snapshots）
-             -> web_api/app.py（FastAPI 只读接口）
-                -> frontend/（Vue 3 单页应用，Nginx Basic Auth + HTTPS）
+       -> scan_service/job.py（MySQL 分布式锁、交易日历校验、覆盖率门禁、实时进度上报）
+          -> MySQL 8.x（8 张表：行情日线、基准指数、股票名录、实盘持仓、扫描批次、买入候选、卖出检查、持仓快照）
+             -> web_api/app.py（FastAPI REST API：看板查询、持仓 CRUD、触发扫描、进度查询、CSV 流式导出）
+                -> frontend/（Vue 3 独立前端：最新结果 / 历史归档 / 持仓管理）
 ```
+
+> 默认所有数据全部入 MySQL，不在本地生成 CSV/HTML/SQLite 文件（如需强制落盘可设 `LIVE_WRITE_LOCAL_FILES=1`）。
 
 ## 目录与文件说明
 
@@ -31,32 +32,32 @@ AkShare / 新浪前复权日线
   - 先读取持仓文件并调用共用 `evaluate_exit()` 执行卖出检查，再计算剩余可开仓名额、排除已持仓标的并生成买入候选。
   - 生成买入候选与卖出检查的 CSV/HTML 报告；缓存、输出、持仓和最新别名路径均可通过环境变量（`LIVE_CACHE_DIR`、`LIVE_OUTPUT_ROOT`、`LIVE_POSITION_FILE`、`LIVE_LATEST_DIR`）解耦配置。
 
-### 2. 定时扫描与归档层（`scan_service/`）
+### 2. 数据层与扫描服务（`scan_service/`）
 
-- **`scan_service/job.py`**：服务器定时扫描入口（`python -m scan_service.job`）。
-  - 负责文件互斥锁防重入、交易日历校验（节假日自动跳过）、推算目标信号日、数据覆盖率门禁校验、单只持仓停牌/异常降级为带警告发布（支持 `--strict-positions` 严格拦截）、落库归档与日志重定向。
-- **`scan_service/store.py`**：SQLite 归档存储层（WAL 模式）。
-  - 管理 `scan_runs`、`buy_signals`、`sell_checks`、`position_snapshots` 四张表。
-  - `get_latest()` 返回最新成功批次、最近任务状态，以及用于前端提示的 `server_date`、`is_today_execution`、`stale_notice`。
-- **`scan_service/import_outputs.py`**：历史批次导入工具。
-  - 将 `live_outputs/` 下既有 CSV/HTML 目录经过质量校验后导入 SQLite（自动拦截股票数不足、市场宽度全为 0%、持仓异常或日期不一致的坏批次，不伪造未知的 `pool_count` / `signal_day_count`）。
+- **`scan_service/db.py`**：SQLAlchemy 2 数据库连接池、`.env` 自动加载、8 张 MySQL 表结构定义、批量 Upsert 与 MySQL `GET_LOCK` 分布式任务锁。
+- **`scan_service/market_repo.py`**：股票名录（`stock_meta`）、前复权日线（`stock_daily_bars`）与基准指数（`benchmark_daily_bars`）的读写与除权原子替换。
+- **`scan_service/position_repo.py`**：实盘持仓表（`positions`）增删改查、自动补全股票名称及扫描输入转换。
+- **`scan_service/store.py`**：扫描批次（`scan_runs`）、实时进度更新、买卖结果（`buy_signals` / `sell_checks`）、持仓快照（`position_snapshots`）与 CSV 流式导出。
+- **`scan_service/job.py`**：独立扫描任务入口（`python -m scan_service.job`），供网页手动触发和定时器共用。
+- **`scan_service/import_outputs.py`**：旧版 `live_outputs/` 历史批次校验导入工具。
 
 ### 3. Web 后端接口（`web_api/`）
 
-- **`web_api/app.py`**：FastAPI 只读接口服务。
-  - 提供 `/api/v1/healthz`、`/api/v1/runs/latest`、`/api/v1/runs/dates`、`/api/v1/runs?execution_date=YYYY-MM-DD`、`/api/v1/runs/{run_id}`。
-  - 只读取 SQLite 归档，绝不在页面请求中触发全量扫描。
-- **`requirements-web.txt`**：Web 服务依赖（`fastapi`、`uvicorn`）。
+- **`web_api/app.py`**：FastAPI 前后端分离 REST API（支持 CORS）。
+  - 看板与导出：`/api/v1/healthz`、`/api/v1/runs/latest`、`/api/v1/runs/dates`、`/api/v1/runs`、`/api/v1/runs/{run_id}`、`/api/v1/runs/{run_id}/export?kind=buy|sell`。
+  - 扫描触发与进度：`POST /api/v1/scans/trigger`（拉起独立子进程执行，防重入返回 409）、`GET /api/v1/scans/active`。
+  - 持仓管理：`GET/POST /api/v1/positions`、`PUT/DELETE /api/v1/positions/{id}`。
+- **`requirements-web.txt`**：后端依赖（`fastapi`、`uvicorn`、`sqlalchemy`、`pymysql`、`cryptography`）。
+- **`.env.example`**：本地开发环境变量模板（复制为 `.env` 并填写 `DATABASE_URL`）。
 
 ### 4. Web 前端（`frontend/`，Vue 3 + TypeScript + Vite）
 
-- **`frontend/package.json` / `vite.config.ts` / `tsconfig.json`**：前端依赖、TypeScript 检查与 Vite 构建/本地 `/api` 代理配置。
+- **`frontend/package.json` / `vite.config.ts` / `tsconfig.json`**：前端依赖、TypeScript 检查与 Vite 构建/开发代理配置（支持 `VITE_API_BASE` 跨源配置）。
 - **`frontend/src/App.vue` / `main.ts` / `api.ts` / `types.ts` / `format.ts` / `styles.css`**：导航框架、路由、API 客户端、类型定义、北京时间格式化及全局样式。
-- **`frontend/src/views/LatestView.vue`**：首页，展示最新归档结果、数据过期/运行/失败提示横幅、买卖标签页计数及红色“需卖 N”徽标。
-- **`frontend/src/views/HistoryView.vue`**：历史归档页，按执行日期与批次切换查看过往已归档结果。
-- **`frontend/src/components/RunSummary.vue`**：批次概要卡片（执行日、信号日、市场环境、MA20/MA60 宽度、覆盖率、剩余可开仓数、风控冷却提示与告警信息）。
-- **`frontend/src/components/DataTable.vue`**：支持搜索与列排序的通用表格，对“明日开盘卖出”行、异常持仓行及盈亏率（红涨绿跌）做视觉高亮。
-- **`frontend/node_modules/` & `frontend/dist/`**：本地依赖与生产构建产物（已加入 `.gitignore`）。
+- **`frontend/src/views/LatestView.vue`**：最新结果页，支持「立即扫描」、实时进度条轮询、过期/失败提示横幅、买卖切换、红色卖出徽标与 CSV 导出。
+- **`frontend/src/views/HistoryView.vue`**：历史归档页，按执行日期与批次查看并导出 CSV。
+- **`frontend/src/views/PositionsView.vue`**：持仓管理页，在线新增/编辑/平仓/删除实盘持仓，实时预览 `-9%` 止损线与 `+20%` 止盈启动线。
+- **`frontend/src/components/RunSummary.vue`** / **`DataTable.vue`**：批次概要卡片与高亮排序表格。
 
 ### 5. 服务器部署模板（`deploy/`）
 

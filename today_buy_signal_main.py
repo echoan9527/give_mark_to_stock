@@ -55,6 +55,7 @@ LIVE_CONFIG = {
     "FETCH_MAX_WORKERS": max(1, int(os.environ.get("LIVE_FETCH_WORKERS", "4"))),
     "FETCH_REQUEST_TIMEOUT": float(os.environ.get("LIVE_FETCH_TIMEOUT", "20")),
     "MARKET_CONTEXT_LOOKBACK_DAYS": 90,
+    "WRITE_LOCAL_FILES": os.environ.get("LIVE_WRITE_LOCAL_FILES", "0").strip().lower() in {"1", "true", "yes"},
 }
 
 POSITION_COLUMNS = [
@@ -226,26 +227,33 @@ def has_qfq_price_mismatch(cached, fetched, *, rtol=None, atol=None):
     return False
 
 
-def load_live_stock_data(symbol, name, scan_end):
-    ensure_live_cache_dir()
-    prefix = "sh" if symbol.startswith(("60", "68")) else "sz"
-    full_symbol = f"{prefix}{symbol}"
-    cache_path = os.path.join(LIVE_CONFIG["CACHE_DIR"], f"{full_symbol}.csv")
+def load_live_stock_data(symbol, name, scan_end, *, db_engine=None):
     scan_end_dt = pd.to_datetime(scan_end)
     cached = None
+    cache_path = None
 
-    if os.path.exists(cache_path):
-        try:
-            cached = pd.read_csv(cache_path, index_col="日期", parse_dates=True)
-            cached.sort_index(inplace=True)
-        except Exception:
-            cached = None
+    if db_engine is not None:
+        from scan_service import market_repo
+
+        cached = market_repo.load_stock_bars(db_engine, symbol)
+    else:
+        ensure_live_cache_dir()
+        prefix = "sh" if symbol.startswith(("60", "68")) else "sz"
+        full_symbol = f"{prefix}{symbol}"
+        cache_path = os.path.join(LIVE_CONFIG["CACHE_DIR"], f"{full_symbol}.csv")
+        if os.path.exists(cache_path):
+            try:
+                cached = pd.read_csv(cache_path, index_col="日期", parse_dates=True)
+                cached.sort_index(inplace=True)
+            except Exception:
+                cached = None
 
     latest_cached = None
     if cached is not None and not cached.empty:
         latest_cached = cached.index[-1]
         if latest_cached >= scan_end_dt:
-            return cached if bt.passes_data_quality_filter(cached) else None
+            ready = recalc_stock_indicators(cached) if db_engine is not None else cached
+            return ready if bt.passes_data_quality_filter(ready) else None
         overlap_bars = max(1, int(LIVE_CONFIG.get("CACHE_OVERLAP_BARS", 5)))
         overlap_start = cached.index[max(0, len(cached) - overlap_bars)]
         start_date = overlap_start.strftime("%Y%m%d")
@@ -253,13 +261,18 @@ def load_live_stock_data(symbol, name, scan_end):
         start_date = LIVE_CONFIG["HISTORY_START"]
 
     fetched = fetch_stock_daily_with_retry(symbol, start_date, scan_end)
+    replace_all_in_db = False
+    bars_to_save = None
 
     if cached is None or cached.empty:
         combined = fetched
         if combined is None or combined.empty:
             return None
+        bars_to_save = combined
+        replace_all_in_db = False
     elif fetched is None or fetched.empty:
-        return cached if bt.passes_data_quality_filter(cached) else None
+        ready = recalc_stock_indicators(cached) if db_engine is not None else cached
+        return ready if bt.passes_data_quality_filter(ready) else None
     elif has_qfq_price_mismatch(cached, fetched):
         print(
             f"[!] {symbol} {name} 检测到前复权口径变化，执行全量重拉 ({LIVE_CONFIG['HISTORY_START']}~{scan_end})",
@@ -273,18 +286,30 @@ def load_live_stock_data(symbol, name, scan_end):
             print(f"[!] {symbol} {name} 前复权全量重拉失败，跳过本轮以防复权错位", flush=True)
             return None
         combined = full_fetched
+        bars_to_save = full_fetched
+        replace_all_in_db = True
     elif fetched.index.max() <= latest_cached:
-        return cached if bt.passes_data_quality_filter(cached) else None
+        ready = recalc_stock_indicators(cached) if db_engine is not None else cached
+        return ready if bt.passes_data_quality_filter(ready) else None
     else:
         combined = pd.concat([cached, fetched])
         combined = combined[~combined.index.duplicated(keep="last")].sort_index()
+        bars_to_save = fetched
+        replace_all_in_db = False
 
     combined = recalc_stock_indicators(combined)
     if not bt.passes_data_quality_filter(combined):
         return None
-    tmp_path = f"{cache_path}.tmp"
-    combined.to_csv(tmp_path, encoding="utf-8-sig")
-    os.replace(tmp_path, cache_path)
+
+    if db_engine is not None:
+        from scan_service import market_repo
+
+        market_repo.save_stock_bars(db_engine, symbol, bars_to_save, replace_all=replace_all_in_db)
+    else:
+        tmp_path = f"{cache_path}.tmp"
+        combined.to_csv(tmp_path, encoding="utf-8-sig")
+        os.replace(tmp_path, cache_path)
+
     if fetched is not None and not fetched.empty:
         time.sleep(random.uniform(0.05, 0.15))
     return combined
@@ -320,23 +345,33 @@ def _warmup_js_runtime():
         pass
 
 
-def load_live_market_data(scan_end, stats=None):
-    ensure_live_cache_dir()
+def load_live_market_data(scan_end, stats=None, *, db_engine=None, progress_callback=None):
+    if db_engine is None:
+        ensure_live_cache_dir()
     pool = bt.get_filtered_market_pool()
     if stats is not None:
         stats["pool_count"] = len(pool)
+    if db_engine is not None and pool:
+        from scan_service import market_repo
+
+        market_repo.upsert_stock_meta(db_engine, pool, board="MAIN")
     max_workers = max(1, int(LIVE_CONFIG.get("FETCH_MAX_WORKERS", 4)))
-    print(f"[*] 正在加载主板实盘缓存/增量数据（并发数={max_workers}）...", flush=True)
+    storage_label = "MySQL/数据库" if db_engine is not None else "本地缓存"
+    print(f"[*] 正在加载主板实盘行情（存储={storage_label}，并发数={max_workers}）...", flush=True)
     market_data, active_pool = {}, {}
     skipped = 0
     started_at = time.time()
     last_progress_at = started_at
+    last_cb_at = 0.0
     progress_every = max(1, int(LIVE_CONFIG.get("PROGRESS_EVERY", 20)))
     progress_interval = max(1, int(LIVE_CONFIG.get("PROGRESS_INTERVAL_SECONDS", 60)))
     total_count = len(pool)
 
+    if progress_callback is not None:
+        progress_callback(done=0, total=total_count, valid=0, skipped=0, message=f"开始同步 {total_count} 只主板行情...")
+
     def _log_progress(done_count, code, name):
-        nonlocal last_progress_at
+        nonlocal last_progress_at, last_cb_at
         now = time.time()
         if done_count == 1 or done_count % progress_every == 0 or now - last_progress_at >= progress_interval:
             elapsed = now - started_at
@@ -346,21 +381,32 @@ def load_live_market_data(scan_end, stats=None):
                 flush=True,
             )
             last_progress_at = now
+        if progress_callback is not None and (
+            done_count == total_count or done_count % 25 == 0 or now - last_cb_at >= 3.0
+        ):
+            progress_callback(
+                done=done_count,
+                total=total_count,
+                valid=len(market_data),
+                skipped=skipped,
+                message=f"正在同步行情 {done_count}/{total_count}（当前 {code} {name}）",
+            )
+            last_cb_at = now
 
     if max_workers <= 1 or total_count <= 1:
         for idx, (code, name) in enumerate(pool.items(), start=1):
-            _log_progress(idx, code, name)
-            df = load_live_stock_data(code, name, scan_end)
+            df = load_live_stock_data(code, name, scan_end, db_engine=db_engine)
             if df is None:
                 skipped += 1
-                continue
-            market_data[code] = df
-            active_pool[code] = name
+            else:
+                market_data[code] = df
+                active_pool[code] = name
+            _log_progress(idx, code, name)
     else:
         _warmup_js_runtime()
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             future_map = {
-                executor.submit(load_live_stock_data, code, name, scan_end): (code, name)
+                executor.submit(load_live_stock_data, code, name, scan_end, db_engine=db_engine): (code, name)
                 for code, name in pool.items()
             }
             for done_count, future in enumerate(as_completed(future_map), start=1):
@@ -391,17 +437,26 @@ def recalc_benchmark_indicators(df):
     return df.dropna()
 
 
-def load_live_benchmark(scan_end):
-    ensure_live_cache_dir()
-    cache_path = os.path.join(LIVE_CONFIG["CACHE_DIR"], "sh000300_benchmark.csv")
+def load_live_benchmark(scan_end, *, db_engine=None):
     scan_end_dt = pd.to_datetime(scan_end)
     cached = None
-    if os.path.exists(cache_path):
-        try:
-            cached = pd.read_csv(cache_path, index_col="日期", parse_dates=True)
-            cached.sort_index(inplace=True)
-        except Exception:
-            cached = None
+    cache_path = None
+
+    if db_engine is not None:
+        from scan_service import market_repo
+
+        raw_cached = market_repo.load_benchmark_bars(db_engine, symbol="sh000300", end_date=scan_end_dt)
+        if raw_cached is not None and not raw_cached.empty:
+            cached = recalc_benchmark_indicators(raw_cached)
+    else:
+        ensure_live_cache_dir()
+        cache_path = os.path.join(LIVE_CONFIG["CACHE_DIR"], "sh000300_benchmark.csv")
+        if os.path.exists(cache_path):
+            try:
+                cached = pd.read_csv(cache_path, index_col="日期", parse_dates=True)
+                cached.sort_index(inplace=True)
+            except Exception:
+                cached = None
 
     if cached is not None and not cached.empty and cached.index[-1] >= scan_end_dt:
         return cached
@@ -414,10 +469,15 @@ def load_live_benchmark(scan_end):
         raw.sort_index(inplace=True)
         raw = raw.loc[:scan_end_dt]
         df = recalc_benchmark_indicators(raw)
-        df.to_csv(cache_path, encoding="utf-8-sig")
+        if db_engine is not None:
+            from scan_service import market_repo
+
+            market_repo.save_benchmark_bars(db_engine, raw, symbol="sh000300")
+        else:
+            df.to_csv(cache_path, encoding="utf-8-sig")
         return df
     except Exception as e:
-        print(f"[!] 基准数据更新失败，尝试使用本地缓存: {e}")
+        print(f"[!] 基准数据更新失败，尝试使用已有缓存: {e}")
         return cached
 
 
@@ -505,7 +565,15 @@ def ensure_position_file():
     print(f"[*] 已创建持仓模板: {position_file}")
 
 
-def load_positions():
+def load_positions(*, db_engine=None):
+    if db_engine is not None:
+        from scan_service import position_repo
+
+        return position_repo.load_open_positions_df(
+            db_engine,
+            stop_loss_rate=LIVE_CONFIG["STOP_LOSS_RATE"],
+            trail_trigger=bt.CONFIG["TRAIL_PROFIT_TRIGGER"],
+        )
     ensure_position_file()
     try:
         positions = pd.read_csv(LIVE_CONFIG["POSITION_FILE"])
@@ -689,15 +757,15 @@ def evaluate_position(row, df, scan_date, market_context, stock_pool, params=Non
     }
 
 
-def build_sell_check(market_data, stock_pool, scan_date, market_context, positions=None, params=None):
+def build_sell_check(market_data, stock_pool, scan_date, market_context, positions=None, params=None, db_engine=None):
     if positions is None:
-        positions = load_positions()
+        positions = load_positions(db_engine=db_engine)
     rows = []
     for _, pos in positions.iterrows():
         symbol = normalize_position_code(pos.get("代码"))
         df = market_data.get(symbol)
         if df is None:
-            df = load_live_stock_data(symbol, str(pos.get("名称", "")), bt.CONFIG["TEST_END"])
+            df = load_live_stock_data(symbol, str(pos.get("名称", "")), bt.CONFIG["TEST_END"], db_engine=db_engine)
         rows.append(evaluate_position(pos, df, scan_date, market_context, stock_pool, params=params))
 
     sell_df = pd.DataFrame(rows)
@@ -883,7 +951,15 @@ def resolve_market_context_start(positions, scan_date, lookback_days=None):
     return start_dt
 
 
-def run_scan(target_date, *, publish=True, run_stamp=None):
+def run_scan(
+    target_date,
+    *,
+    publish=False,
+    write_files=None,
+    run_stamp=None,
+    db_engine=None,
+    progress_callback=None,
+):
     scan_end = pd.to_datetime(target_date).strftime("%Y%m%d")
     apply_live_overrides(scan_end)
     params = {
@@ -893,16 +969,25 @@ def run_scan(target_date, *, publish=True, run_stamp=None):
         "RSI_OVERSOLD": LIVE_CONFIG["RSI_OVERSOLD"],
         "TIME_SUNK_TOLERANCE": LIVE_CONFIG["TIME_SUNK_TOLERANCE"],
     }
+    if write_files is None:
+        write_files = LIVE_CONFIG["WRITE_LOCAL_FILES"] if db_engine is not None else True
 
     print("==================== 【主板实盘候选信号扫描】 ====================")
     print(f"[*] 当前冻结参数: {params}")
     print("[*] 股票池: 主板全量；数据口径: 前复权日线。")
 
-    positions = load_positions()
+    positions = load_positions(db_engine=db_engine)
+    if progress_callback is not None:
+        progress_callback(message="正在同步沪深300基准数据...")
     with default_http_timeout(LIVE_CONFIG.get("FETCH_REQUEST_TIMEOUT", 20)):
-        benchmark_data = load_live_benchmark(scan_end)
+        benchmark_data = load_live_benchmark(scan_end, db_engine=db_engine)
         load_stats = {}
-        market_data, stock_pool = load_live_market_data(scan_end, load_stats)
+        market_data, stock_pool = load_live_market_data(
+            scan_end,
+            load_stats,
+            db_engine=db_engine,
+            progress_callback=progress_callback,
+        )
     if not market_data:
         raise RuntimeError("没有可用股票数据，无法生成信号")
 
@@ -910,6 +995,8 @@ def run_scan(target_date, *, publish=True, run_stamp=None):
     if scan_date is None:
         raise RuntimeError("未找到可扫描交易日")
 
+    if progress_callback is not None:
+        progress_callback(message="正在计算市场宽度、持仓卖出与买入打分...")
     context_start = resolve_market_context_start(positions, scan_date)
     market_context = bt.build_market_context(benchmark_data, market_data, start_date=context_start, end_date=scan_date)
     board_profile = bt.get_board_profile("MAIN")
@@ -922,7 +1009,15 @@ def run_scan(target_date, *, publish=True, run_stamp=None):
     )
     market_state = market_context.get(scan_date, {})
 
-    sell_df = build_sell_check(market_data, stock_pool, scan_date, market_context, positions=positions, params=params)
+    sell_df = build_sell_check(
+        market_data,
+        stock_pool,
+        scan_date,
+        market_context,
+        positions=positions,
+        params=params,
+        db_engine=db_engine,
+    )
     held_symbols = (
         {normalize_position_code(code) for code in positions["代码"] if normalize_position_code(code)}
         if not positions.empty and "代码" in positions.columns
@@ -1000,16 +1095,19 @@ def run_scan(target_date, *, publish=True, run_stamp=None):
     if not signal_df.empty:
         signal_df.sort_values(by=["买入分数", "排序分", "20日均成交额"], ascending=False, inplace=True)
 
-    output_paths = save_outputs(
-        signal_df,
-        sell_df,
-        scan_date,
-        market_state,
-        regime_controls,
-        len(stock_pool),
-        publish=publish,
-        run_stamp=run_stamp,
-    )
+    if write_files:
+        output_paths = save_outputs(
+            signal_df,
+            sell_df,
+            scan_date,
+            market_state,
+            regime_controls,
+            len(stock_pool),
+            publish=publish,
+            run_stamp=run_stamp,
+        )
+    else:
+        output_paths = ()
     benchmark_date = benchmark_data.index[-1] if benchmark_data is not None and not benchmark_data.empty else None
     return ScanResult(
         target_date=scan_end,
@@ -1029,17 +1127,26 @@ def run_scan(target_date, *, publish=True, run_stamp=None):
 
 
 def run_live_scanner():
+    from scan_service import db
+
+    db.load_dotenv_if_present()
+    use_db = bool(os.environ.get("DATABASE_URL"))
+    db_engine = db.get_engine() if use_db else None
     target_date = LIVE_CONFIG["SCAN_END_DATE"] or datetime.now().strftime("%Y%m%d")
     try:
-        result = run_scan(target_date)
+        result = run_scan(
+            target_date,
+            publish=not use_db,
+            write_files=LIVE_CONFIG["WRITE_LOCAL_FILES"] if use_db else True,
+            db_engine=db_engine,
+        )
     except RuntimeError as exc:
         print(f"[!] {exc}")
         return
     signal_df, sell_df = result.signals, result.sells
-    output_dir, csv_path, html_path, sell_csv_path, sell_html_path = result.output_paths
     print("\n==================== 【持仓卖出检查】 ====================")
     if sell_df.empty:
-        print(f"[*] 当前没有持仓记录。请在 {LIVE_CONFIG['POSITION_FILE']} 中维护实盘持仓。")
+        print("[*] 当前没有持仓记录。请在网页「持仓管理」或数据库中维护实盘持仓。")
     else:
         sell_alerts = sell_df[sell_df["操作建议"] == "明日开盘卖出"]
         if sell_alerts.empty:
@@ -1067,15 +1174,13 @@ def run_live_scanner():
         except Exception:
             print(display_df.to_string(index=False))
 
-    print(f"\n▶ 输出目录 : {output_dir}")
-    print(f"▶ 买入CSV : {csv_path}")
-    print(f"▶ 买入HTML: {html_path}")
-    print(f"▶ 卖出CSV : {sell_csv_path}")
-    print(f"▶ 卖出HTML: {sell_html_path}")
-    print(f"▶ 最新买入CSV : {LIVE_CONFIG['LATEST_CSV_ALIAS']}")
-    print(f"▶ 最新买入HTML: {LIVE_CONFIG['LATEST_HTML_ALIAS']}")
-    print(f"▶ 最新卖出CSV : {LIVE_CONFIG['LATEST_SELL_CSV_ALIAS']}")
-    print(f"▶ 最新卖出HTML: {LIVE_CONFIG['LATEST_SELL_HTML_ALIAS']}")
+    if result.output_paths:
+        output_dir, csv_path, html_path, sell_csv_path, sell_html_path = result.output_paths
+        print(f"\n▶ 输出目录 : {output_dir}")
+        print(f"▶ 买入CSV : {csv_path}")
+        print(f"▶ 买入HTML: {html_path}")
+        print(f"▶ 卖出CSV : {sell_csv_path}")
+        print(f"▶ 卖出HTML: {sell_html_path}")
     print("[!] 纪律提醒：次日开盘高于“次日最高可买价”放弃；错过开盘后高于“错过补买最高价”放弃。")
     print("[!] 卖出提醒：卖出信号按收盘后判断，执行口径为下一交易日开盘卖出。")
     if result.regime_controls.get("risk_cooldown_note"):

@@ -1,9 +1,8 @@
 import argparse
-import fcntl
 import sys
 import traceback
 import uuid
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -11,7 +10,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 import today_buy_signal_main as scanner
-from scan_service import store
+from scan_service import db, store
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -73,47 +72,94 @@ def resolve_run_dates(executed, calendar=None, target_date=None, check_calendar=
 
 
 def run_job(
-    db_path="data/scan_runs.sqlite3",
+    db_url=None,
     execution_date=None,
     target_date=None,
     check_calendar=True,
     min_coverage=0.8,
     force=False,
     strict_positions=False,
+    source="scheduled_scan",
+    run_id=None,
+    write_files=False,
+    log_file=None,
 ):
     executed = date.fromisoformat(execution_date) if execution_date else now().date()
-    db_path = Path(db_path)
-    lock_path = db_path.with_suffix(".lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError("已有扫描任务运行中") from exc
+    engine = db.get_engine(db_url)
 
+    try:
+        lock_cm = db.acquire_scan_lock(engine)
+        lock_cm.__enter__()
+    except Exception as exc:
+        if run_id and store.run_exists(engine, run_id):
+            store.fail_run(engine, run_id, now().isoformat(), exc)
+        raise
+
+    try:
         calendar = trade_dates() if check_calendar else None
         if check_calendar and executed not in calendar:
-            print(f"{executed} 非交易日，跳过")
-            return None
+            reason = f"{executed} 非交易日，跳过"
+            if run_id and store.run_exists(engine, run_id):
+                store.skip_run(engine, run_id, now().isoformat(), reason)
+            print(reason)
+            return run_id
         target, expected = resolve_run_dates(executed, calendar, target_date, check_calendar)
 
-        run_id = f"{now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}"
-        log_path = db_path.parent / "logs" / f"{run_id}.log"
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = store.connect(db_path)
-        store.begin_run(conn, run_id, executed.isoformat(), target, now().isoformat(), log_path, source="scheduled_scan")
+        active_run_id = run_id or f"{now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}"
+        if not store.run_exists(engine, active_run_id):
+            store.begin_run(
+                engine,
+                active_run_id,
+                executed.isoformat(),
+                target,
+                now().isoformat(),
+                log_file or "",
+                source=source,
+            )
+
         try:
-            existing = store.get_success_for_signal_date(conn, parse_day(target).isoformat())
+            existing = store.get_success_for_signal_date(engine, parse_day(target).isoformat())
             if existing and not force:
                 reason = f"信号日 {existing['signal_date']} 已有成功批次 {existing['run_id']}，跳过重复扫描。"
-                store.skip_run(conn, run_id, now().isoformat(), reason)
-                log_path.write_text(reason + "\n", encoding="utf-8")
+                store.skip_run(engine, active_run_id, now().isoformat(), reason)
                 print(f"扫描跳过：{reason}")
-                return run_id
+                return active_run_id
 
-            with log_path.open("w", encoding="utf-8", buffering=1) as log:
-                with redirect_stdout(log), redirect_stderr(log):
-                    result = scanner.run_scan(target, publish=False, run_stamp=run_id)
+            def on_progress(done=None, total=None, valid=None, skipped=None, message=None):
+                store.update_progress(
+                    engine,
+                    active_run_id,
+                    done=done,
+                    total=total,
+                    valid=valid,
+                    skipped=skipped,
+                    message=message,
+                )
+
+            if log_file:
+                log_path = Path(log_file)
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                stream_cm = log_path.open("w", encoding="utf-8", buffering=1)
+            else:
+                stream_cm = nullcontext()
+
+            with stream_cm as log_handle:
+                redirect_cm = (
+                    redirect_stdout(log_handle) if log_handle is not None else nullcontext()
+                )
+                redirect_err_cm = (
+                    redirect_stderr(log_handle) if log_handle is not None else nullcontext()
+                )
+                with redirect_cm, redirect_err_cm:
+                    result = scanner.run_scan(
+                        target,
+                        publish=False,
+                        write_files=write_files,
+                        run_stamp=active_run_id,
+                        db_engine=engine,
+                        progress_callback=on_progress,
+                    )
+                    on_progress(message="正在校验扫描结果并写入数据库...")
                     warnings = validate(
                         result,
                         expected,
@@ -123,26 +169,30 @@ def run_job(
                     warning_text = ("警告：" + "；".join(warnings)) if warnings else None
                     if warning_text:
                         print(f"[!] {warning_text}")
-                    store.publish_run(conn, run_id, now().isoformat(), result, warning=warning_text)
-                    try:
-                        scanner.publish_latest(result.output_paths)
-                    except OSError:
-                        traceback.print_exc()
-                    print(f"批次 {run_id} 已归档；信号日 {result.signal_date.date()}")
-            print(f"扫描成功：{run_id}，日志 {log_path}")
-            return run_id
+                    store.publish_run(engine, active_run_id, now().isoformat(), result, warning=warning_text)
+                    if write_files and result.output_paths:
+                        try:
+                            scanner.publish_latest(result.output_paths)
+                        except OSError:
+                            traceback.print_exc()
+                    print(f"批次 {active_run_id} 已入库归档；信号日 {result.signal_date.date()}")
+            print(f"扫描成功：{active_run_id}")
+            return active_run_id
         except BaseException as exc:
-            store.fail_run(conn, run_id, now().isoformat(), exc)
-            with log_path.open("a", encoding="utf-8") as log:
-                traceback.print_exc(file=log)
+            store.fail_run(engine, active_run_id, now().isoformat(), exc)
+            if log_file:
+                with Path(log_file).open("a", encoding="utf-8") as log_handle:
+                    traceback.print_exc(file=log_handle)
+            else:
+                traceback.print_exc()
             raise
-        finally:
-            conn.close()
+    finally:
+        lock_cm.__exit__(None, None, None)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="主板扫描独立归档任务")
-    parser.add_argument("--db", default="data/scan_runs.sqlite3")
+    parser = argparse.ArgumentParser(description="主板扫描独立归档任务（MySQL / SQLAlchemy）")
+    parser.add_argument("--db", default=None, help="数据库连接串（默认读取 DATABASE_URL）")
     parser.add_argument("--execution-date", help="YYYY-MM-DD；只供受控补跑使用")
     parser.add_argument("--target-date", help="YYYY-MM-DD 或 YYYYMMDD；默认取执行日的上一个交易日")
     parser.add_argument("--no-calendar-check", action="store_true", help="跳过交易日历和结果日期校验，仅用于本地联调")
@@ -153,6 +203,10 @@ def main():
         action="store_true",
         help="持仓无法判断时直接判定整批失败，而不是带警告发布",
     )
+    parser.add_argument("--source", default="scheduled_scan", help="任务来源标记")
+    parser.add_argument("--run-id", default=None, help="复用预先创建的 run_id")
+    parser.add_argument("--write-files", action="store_true", help="同时生成本地 CSV/HTML 文件（默认关闭）")
+    parser.add_argument("--log-file", default=None, help="可选日志文件路径（默认直接输出到标准输出）")
     args = parser.parse_args()
     try:
         run_job(
@@ -163,6 +217,10 @@ def main():
             min_coverage=args.min_coverage,
             force=args.force,
             strict_positions=args.strict_positions,
+            source=args.source,
+            run_id=args.run_id,
+            write_files=args.write_files,
+            log_file=args.log_file,
         )
     except Exception as exc:
         print(f"扫描失败：{exc}", file=sys.stderr)

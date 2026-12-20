@@ -15,6 +15,11 @@ export interface ScanRun {
   pool_count: number | null
   active_count: number | null
   signal_day_count: number | null
+  progress_done?: number | null
+  progress_total?: number | null
+  progress_valid?: number | null
+  progress_skipped?: number | null
+  progress_message?: string | null
   source: string | null
   market_state: Record<string, unknown> | null
   regime_controls: Record<string, unknown> | null
@@ -30,4 +35,35 @@ export interface LatestResponse {
   server_date?: string
   is_today_execution?: boolean
   stale_notice?: string | null
+}
+
+export interface PositionItem {
+  id: number
+  symbol: string
+  name: string
+  buy_date: string
+  buy_price: number
+  shares: number
+  signal_regime: string
+  note: string
+  status: 'open' | 'closed'
+  created_at: string
+  updated_at: string
+}
+
+export interface PositionPayload {
+  symbol: string
+  name: string
+  buy_date: string
+  buy_price: number
+  shares: number
+  signal_regime: string
+  note: string
+  status?: 'open' | 'closed'
+}
+
+export interface ScanTriggerPayload {
+  target_date?: string | null
+  check_calendar?: boolean
+  force?: boolean
 }
