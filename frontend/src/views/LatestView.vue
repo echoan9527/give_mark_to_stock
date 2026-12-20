@@ -2,8 +2,39 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { exportRunUrl, fetchActiveScan, fetchLatest, triggerScan } from '../api'
 import type { LatestResponse, ScanRun } from '../types'
+import BreadthChart from '../components/BreadthChart.vue'
 import DataTable from '../components/DataTable.vue'
 import RunSummary from '../components/RunSummary.vue'
+
+const BUY_COMPACT_COLS = [
+  '代码',
+  '名称',
+  '买入分数',
+  '收盘价',
+  '次日最高可买价',
+  '错过补买最高价',
+  '止损参考价',
+  '止盈参考价',
+  '建议单票仓位',
+  '剩余可开仓数'
+]
+
+const SELL_COMPACT_COLS = [
+  '代码',
+  '名称',
+  '操作建议',
+  '触发原因',
+  '买入价',
+  '最新收盘价',
+  '当前盈亏率',
+  '持仓天数',
+  '近3日破位天数',
+  '持仓市值',
+  '止损线',
+  '止盈启动线'
+]
+
+const breadthChartRef = ref<InstanceType<typeof BreadthChart> | null>(null)
 
 const data = ref<LatestResponse | null>(null)
 const activeScan = ref<ScanRun | null>(null)
@@ -50,6 +81,7 @@ function startPolling() {
       if (!res.active) {
         stopPolling()
         await load()
+        breadthChartRef.value?.reload()
       }
     } catch {
       // ignore transient poll errors
@@ -152,6 +184,7 @@ onUnmounted(stopPolling)
       <p v-if="data?.stale_notice" class="warning">{{ data.stale_notice }}</p>
       <RunSummary :run="data?.result || null" title="最新成功批次" />
       <RunSummary v-if="data?.recent_run?.run_id !== data?.result?.run_id" :run="data?.recent_run || null" title="最近任务状态" />
+      <BreadthChart ref="breadthChartRef" />
 
       <div class="tabs-bar">
         <div class="tabs">
@@ -168,11 +201,15 @@ onUnmounted(stopPolling)
 
       <DataTable
         v-if="tab === 'buy'"
+        table-key="buy"
+        :compact-columns="BUY_COMPACT_COLS"
         :rows="data?.result?.buy_signals || []"
         empty-text="该批次没有买入候选。"
       />
       <DataTable
         v-else
+        table-key="sell"
+        :compact-columns="SELL_COMPACT_COLS"
         :rows="data?.result?.sell_checks || []"
         empty-text="该批次没有持仓卖出检查记录。"
       />

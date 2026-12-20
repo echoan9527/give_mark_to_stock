@@ -1,19 +1,105 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 const props = defineProps<{
   rows: Record<string, unknown>[]
   emptyText: string
+  tableKey?: string
+  compactColumns?: string[]
 }>()
+
+type ViewMode = 'compact' | 'full' | 'custom'
 
 const query = ref('')
 const sortColumn = ref('')
 const sortDirection = ref<'asc' | 'desc'>('asc')
+const showPicker = ref(false)
 
-const columns = computed(() => {
+const storageKey = computed(() => (props.tableKey ? `main-board-table-cols:${props.tableKey}` : ''))
+
+function loadSavedPref(): { mode: ViewMode; custom: string[] } | null {
+  if (!storageKey.value) return null
+  try {
+    const raw = localStorage.getItem(storageKey.value)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (parsed && (parsed.mode === 'compact' || parsed.mode === 'full' || parsed.mode === 'custom')) {
+      return {
+        mode: parsed.mode,
+        custom: Array.isArray(parsed.custom) ? parsed.custom : []
+      }
+    }
+  } catch {
+    // ignore corrupt storage
+  }
+  return null
+}
+
+const initialPref = loadSavedPref()
+const viewMode = ref<ViewMode>(
+  initialPref?.mode ?? (props.compactColumns && props.compactColumns.length ? 'compact' : 'full')
+)
+const customColumns = ref<string[]>(initialPref?.custom ?? [])
+
+const allColumns = computed(() => {
   const first = props.rows[0]
   return first ? Object.keys(first) : []
 })
+
+const hasCompact = computed(() => Boolean(props.compactColumns && props.compactColumns.length > 0))
+
+const visibleColumns = computed(() => {
+  if (!allColumns.value.length) return []
+  if (viewMode.value === 'full') return allColumns.value
+  if (viewMode.value === 'compact' && hasCompact.value) {
+    const preferred = props.compactColumns!.filter((col) => allColumns.value.includes(col))
+    return preferred.length ? preferred : allColumns.value
+  }
+  if (viewMode.value === 'custom' && customColumns.value.length) {
+    const selected = allColumns.value.filter((col) => customColumns.value.includes(col))
+    return selected.length ? selected : allColumns.value
+  }
+  return allColumns.value
+})
+
+function persistPref() {
+  if (!storageKey.value) return
+  try {
+    localStorage.setItem(
+      storageKey.value,
+      JSON.stringify({ mode: viewMode.value, custom: customColumns.value })
+    )
+  } catch {
+    // ignore quota errors
+  }
+}
+
+watch([viewMode, customColumns], persistPref, { deep: true })
+
+function setMode(mode: 'compact' | 'full') {
+  viewMode.value = mode
+  showPicker.value = false
+}
+
+function toggleColumn(col: string) {
+  const base =
+    viewMode.value === 'custom' && customColumns.value.length
+      ? [...customColumns.value]
+      : [...visibleColumns.value]
+  const idx = base.indexOf(col)
+  if (idx >= 0) {
+    if (base.length <= 1) return // keep at least 1 column
+    base.splice(idx, 1)
+  } else {
+    base.push(col)
+  }
+  customColumns.value = base
+  viewMode.value = 'custom'
+}
+
+function isColumnVisible(col: string) {
+  return visibleColumns.value.includes(col)
+}
 
 const filteredRows = computed(() => {
   const text = query.value.trim().toLowerCase()
@@ -122,15 +208,67 @@ function cellClass(column: string, value: unknown) {
 <template>
   <div class="table-block">
     <div class="table-tools" v-if="rows.length">
-      <input v-model="query" type="search" placeholder="搜索代码或名称" />
-      <span>{{ sortedRows.length }} / {{ rows.length }}</span>
+      <div class="table-tools-left">
+        <input v-model="query" type="search" placeholder="搜索代码或名称" />
+        <span class="table-count">{{ sortedRows.length }} / {{ rows.length }}</span>
+      </div>
+      <div class="table-tools-right">
+        <div v-if="hasCompact" class="view-switch">
+          <button
+            type="button"
+            class="btn-sm"
+            :class="{ active: viewMode === 'compact' }"
+            @click="setMode('compact')"
+          >
+            精简视图
+          </button>
+          <button
+            type="button"
+            class="btn-sm"
+            :class="{ active: viewMode === 'full' }"
+            @click="setMode('full')"
+          >
+            完整视图
+          </button>
+        </div>
+        <button
+          type="button"
+          class="btn-sm"
+          :class="{ active: showPicker || viewMode === 'custom' }"
+          @click="showPicker = !showPicker"
+        >
+          列设置 ({{ visibleColumns.length }}/{{ allColumns.length }})
+        </button>
+      </div>
     </div>
+
+    <div v-if="showPicker && allColumns.length" class="col-picker">
+      <div class="col-picker-head">
+        <span>勾选要显示的列（自动记住选择）</span>
+        <div class="col-picker-actions">
+          <button v-if="hasCompact" type="button" class="btn-sm" @click="setMode('compact')">恢复精简</button>
+          <button type="button" class="btn-sm" @click="setMode('full')">全选</button>
+          <button type="button" class="btn-sm" @click="showPicker = false">收起</button>
+        </div>
+      </div>
+      <div class="col-picker-grid">
+        <label v-for="col in allColumns" :key="col" class="col-option">
+          <input type="checkbox" :checked="isColumnVisible(col)" @change="toggleColumn(col)" />
+          <span>{{ col }}</span>
+        </label>
+      </div>
+    </div>
+
     <div v-if="!rows.length" class="empty">{{ emptyText }}</div>
     <div v-else class="table-wrap">
       <table>
         <thead>
           <tr>
-            <th v-for="column in columns" :key="column" :aria-sort="sortColumn === column ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'">
+            <th
+              v-for="column in visibleColumns"
+              :key="column"
+              :aria-sort="sortColumn === column ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'"
+            >
               <button class="sort-button" type="button" @click="toggleSort(column)">
                 <span>{{ column }}</span>
                 <span class="sort-mark">{{ sortMark(column) }}</span>
@@ -140,7 +278,7 @@ function cellClass(column: string, value: unknown) {
         </thead>
         <tbody>
           <tr v-for="(row, index) in sortedRows" :key="index" :class="rowClass(row)">
-            <td v-for="column in columns" :key="column" :class="cellClass(column, row[column])">
+            <td v-for="column in visibleColumns" :key="column" :class="cellClass(column, row[column])">
               {{ display(column, row[column]) }}
             </td>
           </tr>

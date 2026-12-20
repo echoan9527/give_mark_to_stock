@@ -168,6 +168,50 @@ class MySQLRepoAndWebApiTest(unittest.TestCase):
             self.assertIn("600000", body)
             self.assertIn("浦发银行", body)
 
+            # Delete run removes batch and returns 404 thereafter
+            deleted = api_module.delete_run(triggered["run_id"])
+            self.assertTrue(deleted["deleted"])
+            with self.assertRaises(api_module.HTTPException) as not_found_ctx:
+                api_module.run_detail(triggered["run_id"])
+            self.assertEqual(not_found_ctx.exception.status_code, 404)
+
+    def test_positions_include_latest_quotes_and_market_breadth_history(self):
+        dates = pd.date_range("2026-01-05", periods=80, freq="B")
+        # Stock A rises monotonically (above MA20 & MA60 at end); Stock B falls (below MA20 & MA60)
+        closes_a = [round(10.0 + i * 0.1, 2) for i in range(80)]
+        closes_b = [round(20.0 - i * 0.1, 2) for i in range(80)]
+        market_repo.save_stock_bars(self.engine, "600000", _make_daily_df(dates, closes_a))
+        market_repo.save_stock_bars(self.engine, "000001", _make_daily_df(dates, closes_b))
+        bench_df = pd.DataFrame({"收盘": [3500.0 + i * 2.0 for i in range(80)]}, index=dates)
+        market_repo.save_benchmark_bars(self.engine, bench_df)
+
+        position_repo.create_position(
+            self.engine,
+            symbol="600000",
+            name="浦发银行",
+            buy_date=date(2026, 2, 1),
+            buy_price=10.0,
+            shares=1000,
+            signal_regime="强",
+        )
+
+        with patch.object(api_module, "get_db_engine", return_value=self.engine):
+            pos_list = api_module.list_positions("open")["positions"]
+            self.assertEqual(len(pos_list), 1)
+            self.assertAlmostEqual(pos_list[0]["latest_close"], closes_a[-1], places=3)
+            self.assertAlmostEqual(pos_list[0]["market_value"], closes_a[-1] * 1000, places=2)
+            self.assertAlmostEqual(pos_list[0]["unrealized_pnl"], (closes_a[-1] - 10.0) * 1000, places=2)
+            self.assertGreater(pos_list[0]["unrealized_pnl_rate"], 0)
+
+            breadth = api_module.market_breadth(days=20)
+            self.assertEqual(len(breadth["series"]), 20)
+            last_pt = breadth["series"][-1]
+            self.assertEqual(last_pt["date"], dates[-1].strftime("%Y-%m-%d"))
+            # 1 of 2 stocks above MA20/MA60 -> 0.5, benchmark trending up -> 中
+            self.assertAlmostEqual(last_pt["ma20_ratio"], 0.5)
+            self.assertAlmostEqual(last_pt["ma60_ratio"], 0.5)
+            self.assertEqual(last_pt["regime"], "中")
+
 
 if __name__ == "__main__":
     unittest.main()

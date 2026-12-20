@@ -1,4 +1,11 @@
-import type { LatestResponse, PositionItem, PositionPayload, ScanRun, ScanTriggerPayload } from './types'
+import type {
+  BreadthResponse,
+  LatestResponse,
+  PositionItem,
+  PositionPayload,
+  ScanRun,
+  ScanTriggerPayload
+} from './types'
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/+$/, '') || ''
 
@@ -39,6 +46,16 @@ export function fetchRuns(executionDate: string) {
 
 export function fetchRun(runId: string) {
   return request<ScanRun>(`/api/v1/runs/${encodeURIComponent(runId)}`)
+}
+
+export function deleteRun(runId: string) {
+  return request<{ deleted: boolean; run_id: string }>(`/api/v1/runs/${encodeURIComponent(runId)}`, {
+    method: 'DELETE'
+  })
+}
+
+export function fetchMarketBreadth(days = 60) {
+  return request<BreadthResponse>(`/api/v1/market/breadth?days=${days}`)
 }
 
 export function exportRunUrl(runId: string, kind: 'buy' | 'sell') {

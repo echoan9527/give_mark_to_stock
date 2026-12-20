@@ -49,6 +49,32 @@ export interface PositionItem {
   status: 'open' | 'closed'
   created_at: string
   updated_at: string
+  latest_close?: number | null
+  latest_trade_date?: string | null
+  cost_value?: number
+  market_value?: number | null
+  unrealized_pnl?: number | null
+  unrealized_pnl_rate?: number | null
+}
+
+export interface BreadthPoint {
+  date: string
+  ma20_ratio: number
+  ma60_ratio: number
+  stock_count: number
+  bench_close: number | null
+  regime: '强' | '中' | '弱'
+}
+
+export interface BreadthResponse {
+  days: number
+  thresholds: {
+    strong_ma20: number
+    neutral_ma20: number
+    strong_ma60: number
+    neutral_ma60: number
+  }
+  series: BreadthPoint[]
 }
 
 export interface PositionPayload {

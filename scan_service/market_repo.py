@@ -1,4 +1,5 @@
-from datetime import datetime
+import threading
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -9,6 +10,8 @@ from scan_service.db import benchmark_daily_bars, stock_daily_bars, stock_meta, 
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+_BREADTH_CACHE_LOCK = threading.Lock()
+_BREADTH_CACHE = {}
 
 
 def _clean_float(value):
@@ -159,3 +162,118 @@ def save_benchmark_bars(engine, df, symbol="sh000300"):
     with engine.begin() as conn:
         upsert_rows(conn, benchmark_daily_bars, rows, ["open", "high", "low", "close", "volume"])
     return len(rows)
+
+
+def compute_market_breadth_history(engine, *, days=60, benchmark_symbol="sh000300"):
+    """计算最近 N 个交易日主板 MA20/MA60 市场宽度走势（带缓存，按库内最新日期自动失效）。"""
+    days = max(5, min(int(days), 180))
+    with engine.connect() as conn:
+        max_stock_date = conn.execute(select(func.max(stock_daily_bars.c.trade_date))).scalar()
+        max_bench_date = conn.execute(
+            select(func.max(benchmark_daily_bars.c.trade_date)).where(
+                benchmark_daily_bars.c.symbol == benchmark_symbol
+            )
+        ).scalar()
+
+    if max_stock_date is None:
+        return []
+
+    cache_key = (str(engine.url), max_stock_date, max_bench_date, days)
+    with _BREADTH_CACHE_LOCK:
+        cached = _BREADTH_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    # Need ~65 extra trading days (~110 calendar days) before the display window to compute MA60 reliably.
+    lookback_calendar_days = int(days * 1.7) + 120
+    cutoff_date = max_stock_date - timedelta(days=lookback_calendar_days)
+
+    with engine.connect() as conn:
+        stock_rows = conn.execute(
+            select(
+                stock_daily_bars.c.trade_date,
+                stock_daily_bars.c.symbol,
+                stock_daily_bars.c.close,
+            ).where(stock_daily_bars.c.trade_date >= cutoff_date)
+        ).fetchall()
+        bench_rows = conn.execute(
+            select(
+                benchmark_daily_bars.c.trade_date,
+                benchmark_daily_bars.c.close,
+            )
+            .where(
+                benchmark_daily_bars.c.symbol == benchmark_symbol,
+                benchmark_daily_bars.c.trade_date >= cutoff_date,
+            )
+            .order_by(benchmark_daily_bars.c.trade_date.asc())
+        ).fetchall()
+
+    if not stock_rows:
+        return []
+
+    stock_df = pd.DataFrame(stock_rows, columns=["trade_date", "symbol", "close"])
+    close_mat = stock_df.pivot_table(index="trade_date", columns="symbol", values="close", aggfunc="last").sort_index()
+    ma20_mat = close_mat.rolling(20, min_periods=20).mean()
+    ma60_mat = close_mat.rolling(60, min_periods=60).mean()
+
+    valid_total = close_mat.notna().sum(axis=1)
+    above_ma20 = (close_mat > ma20_mat).sum(axis=1)
+    above_ma60 = (close_mat > ma60_mat).sum(axis=1)
+    ma20_ratio_s = (above_ma20 / valid_total.replace(0, np.nan)).fillna(0.0)
+    ma60_ratio_s = (above_ma60 / valid_total.replace(0, np.nan)).fillna(0.0)
+
+    bench_map = {}
+    if bench_rows:
+        bdf = pd.DataFrame(bench_rows, columns=["trade_date", "close"]).set_index("trade_date").sort_index()
+        bdf["ma20"] = bdf["close"].rolling(20, min_periods=20).mean()
+        bdf["ma60"] = bdf["close"].rolling(60, min_periods=60).mean()
+        bdf["ma20_prev5"] = bdf["ma20"].shift(5)
+        for dt, row in bdf.iterrows():
+            bench_map[dt] = row
+
+    display_dates = list(close_mat.index[-days:])
+    series = []
+    for dt in display_dates:
+        ma20_ratio = float(ma20_ratio_s.loc[dt])
+        ma60_ratio = float(ma60_ratio_s.loc[dt])
+        stock_count = int(valid_total.loc[dt])
+
+        bench_close = None
+        bench_close_above_ma20 = True
+        bench_ma20_up = True
+        bench_close_above_ma60 = True
+        if dt in bench_map:
+            brow = bench_map[dt]
+            bench_close = round(float(brow["close"]), 2) if not pd.isna(brow["close"]) else None
+            if not pd.isna(brow["ma20"]):
+                bench_close_above_ma20 = bool(brow["close"] >= brow["ma20"])
+            if not pd.isna(brow["ma20"]) and not pd.isna(brow["ma20_prev5"]):
+                bench_ma20_up = bool(brow["ma20"] >= brow["ma20_prev5"])
+            if not pd.isna(brow["ma60"]):
+                bench_close_above_ma60 = bool(brow["close"] >= brow["ma60"])
+
+        bench_ok = bench_close_above_ma20 and bench_ma20_up
+        if bench_ok and bench_close_above_ma60 and ma20_ratio >= 0.55 and ma60_ratio >= 0.45:
+            regime = "强"
+        elif bench_ok and ma20_ratio >= 0.35 and ma60_ratio >= 0.25:
+            regime = "中"
+        else:
+            regime = "弱"
+
+        series.append(
+            {
+                "date": dt.isoformat() if hasattr(dt, "isoformat") else str(dt),
+                "ma20_ratio": round(ma20_ratio, 4),
+                "ma60_ratio": round(ma60_ratio, 4),
+                "stock_count": stock_count,
+                "bench_close": bench_close,
+                "regime": regime,
+            }
+        )
+
+    with _BREADTH_CACHE_LOCK:
+        # Keep cache bounded
+        if len(_BREADTH_CACHE) >= 16:
+            _BREADTH_CACHE.clear()
+        _BREADTH_CACHE[cache_key] = series
+    return series

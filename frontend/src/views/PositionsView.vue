@@ -39,6 +39,57 @@ const trailStartPreview = computed(() => {
   return price > 0 ? (price * 1.2).toFixed(3) : '-'
 })
 
+const openItems = computed(() => items.value.filter((item) => item.status === 'open'))
+
+const portfolioSummary = computed(() => {
+  let totalCost = 0
+  let totalMarket = 0
+  let quotedCount = 0
+  for (const item of openItems.value) {
+    const cost = item.cost_value ?? item.buy_price * item.shares
+    totalCost += cost
+    if (item.market_value !== null && item.market_value !== undefined) {
+      totalMarket += item.market_value
+      quotedCount += 1
+    } else {
+      totalMarket += cost
+    }
+  }
+  const pnl = quotedCount > 0 ? totalMarket - totalCost : null
+  const pnlRate = pnl !== null && totalCost > 0 ? pnl / totalCost : null
+  return {
+    count: openItems.value.length,
+    totalCost,
+    totalMarket: quotedCount > 0 ? totalMarket : null,
+    pnl,
+    pnlRate
+  }
+})
+
+function formatMoney(value: number | null | undefined) {
+  if (value === null || value === undefined || Number.isNaN(value)) return '-'
+  return value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+}
+
+function formatSignedMoney(value: number | null | undefined) {
+  if (value === null || value === undefined || Number.isNaN(value)) return '-'
+  const prefix = value > 0 ? '+' : ''
+  return `${prefix}${formatMoney(value)}`
+}
+
+function formatPct(value: number | null | undefined) {
+  if (value === null || value === undefined || Number.isNaN(value)) return '-'
+  const prefix = value > 0 ? '+' : ''
+  return `${prefix}${(value * 100).toFixed(2)}%`
+}
+
+function pnlClass(value: number | null | undefined) {
+  if (value === null || value === undefined || Number.isNaN(value)) return ''
+  if (value > 0) return 'cell-up'
+  if (value < 0) return 'cell-down'
+  return ''
+}
+
 async function load() {
   loading.value = true
   error.value = ''
@@ -205,6 +256,31 @@ onMounted(load)
       <p v-if="error" class="error">{{ error }}</p>
     </section>
 
+    <section v-if="portfolioSummary.count > 0" class="summary">
+      <div class="summary-head">
+        <h2>持仓实时汇总（持仓中 {{ portfolioSummary.count }} 只）</h2>
+        <span class="hint-text">基于 MySQL 最新已入库日线收盘价</span>
+      </div>
+      <dl class="metrics">
+        <div>
+          <dt>总买入成本</dt>
+          <dd>{{ formatMoney(portfolioSummary.totalCost) }}</dd>
+        </div>
+        <div>
+          <dt>当前总市值</dt>
+          <dd>{{ formatMoney(portfolioSummary.totalMarket) }}</dd>
+        </div>
+        <div>
+          <dt>总浮动盈亏</dt>
+          <dd :class="pnlClass(portfolioSummary.pnl)">{{ formatSignedMoney(portfolioSummary.pnl) }}</dd>
+        </div>
+        <div>
+          <dt>总盈亏率</dt>
+          <dd :class="pnlClass(portfolioSummary.pnlRate)">{{ formatPct(portfolioSummary.pnlRate) }}</dd>
+        </div>
+      </dl>
+    </section>
+
     <div class="tabs">
       <button :class="{ active: statusFilter === 'open' }" type="button" @click="switchFilter('open')">持仓中</button>
       <button :class="{ active: statusFilter === 'closed' }" type="button" @click="switchFilter('closed')">已平仓</button>
@@ -222,7 +298,11 @@ onMounted(load)
             <th>状态</th>
             <th>买入日</th>
             <th>买入价</th>
+            <th>最新收盘</th>
             <th>买入数量</th>
+            <th>持仓市值</th>
+            <th>浮动盈亏</th>
+            <th>盈亏率</th>
             <th>止损线(-9%)</th>
             <th>止盈启动(+20%)</th>
             <th>信号日环境</th>
@@ -241,7 +321,17 @@ onMounted(load)
             </td>
             <td>{{ item.buy_date }}</td>
             <td>{{ item.buy_price.toFixed(3) }}</td>
+            <td>
+              <span v-if="item.latest_close !== null && item.latest_close !== undefined">
+                {{ item.latest_close.toFixed(3) }}
+                <small v-if="item.latest_trade_date" class="sub-date">{{ item.latest_trade_date.slice(5) }}</small>
+              </span>
+              <span v-else>-</span>
+            </td>
             <td>{{ item.shares }}</td>
+            <td>{{ formatMoney(item.market_value) }}</td>
+            <td :class="pnlClass(item.unrealized_pnl)">{{ formatSignedMoney(item.unrealized_pnl) }}</td>
+            <td :class="pnlClass(item.unrealized_pnl_rate)">{{ formatPct(item.unrealized_pnl_rate) }}</td>
             <td>{{ (item.buy_price * 0.91).toFixed(3) }}</td>
             <td>{{ (item.buy_price * 1.2).toFixed(3) }}</td>
             <td>{{ item.signal_regime || '-' }}</td>

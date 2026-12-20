@@ -2,9 +2,9 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import and_, delete, func, insert, select, update
 
-from scan_service.db import positions, stock_meta
+from scan_service.db import positions, stock_daily_bars, stock_meta
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -48,13 +48,74 @@ def _lookup_stock_name(conn, symbol):
     return conn.execute(select(stock_meta.c.name).where(stock_meta.c.symbol == symbol)).scalar()
 
 
-def list_positions(engine, *, status="open"):
+def _latest_quotes_map(conn, symbols):
+    if not symbols:
+        return {}
+    latest_subq = (
+        select(
+            stock_daily_bars.c.symbol,
+            func.max(stock_daily_bars.c.trade_date).label("max_date"),
+        )
+        .where(stock_daily_bars.c.symbol.in_(list(symbols)))
+        .group_by(stock_daily_bars.c.symbol)
+        .subquery()
+    )
+    stmt = select(
+        stock_daily_bars.c.symbol,
+        stock_daily_bars.c.trade_date,
+        stock_daily_bars.c.close,
+    ).join(
+        latest_subq,
+        and_(
+            stock_daily_bars.c.symbol == latest_subq.c.symbol,
+            stock_daily_bars.c.trade_date == latest_subq.c.max_date,
+        ),
+    )
+    quotes = {}
+    for sym, trade_dt, close in conn.execute(stmt):
+        quotes[sym] = {
+            "latest_trade_date": trade_dt.isoformat() if isinstance(trade_dt, date) else str(trade_dt),
+            "latest_close": float(close) if close is not None else None,
+        }
+    return quotes
+
+
+def _attach_quote_fields(item, quote):
+    buy_price = float(item["buy_price"])
+    shares = int(item["shares"] or 0)
+    cost_value = round(buy_price * shares, 2)
+    latest_close = quote.get("latest_close") if quote else None
+    latest_date = quote.get("latest_trade_date") if quote else None
+    if latest_close is not None and buy_price > 0:
+        market_value = round(latest_close * shares, 2)
+        unrealized_pnl = round((latest_close - buy_price) * shares, 2)
+        unrealized_pnl_rate = latest_close / buy_price - 1
+    else:
+        market_value = None
+        unrealized_pnl = None
+        unrealized_pnl_rate = None
+    return {
+        **item,
+        "latest_close": round(latest_close, 3) if latest_close is not None else None,
+        "latest_trade_date": latest_date,
+        "cost_value": cost_value,
+        "market_value": market_value,
+        "unrealized_pnl": unrealized_pnl,
+        "unrealized_pnl_rate": unrealized_pnl_rate,
+    }
+
+
+def list_positions(engine, *, status="open", include_quotes=False):
     stmt = select(positions)
     if status and status != "all":
         stmt = stmt.where(positions.c.status == status)
     stmt = stmt.order_by(positions.c.status.asc(), positions.c.buy_date.desc(), positions.c.id.desc())
     with engine.connect() as conn:
-        return [_serialize_row(row) for row in conn.execute(stmt)]
+        items = [_serialize_row(row) for row in conn.execute(stmt)]
+        if not include_quotes or not items:
+            return items
+        quotes = _latest_quotes_map(conn, {item["symbol"] for item in items})
+        return [_attach_quote_fields(item, quotes.get(item["symbol"])) for item in items]
 
 
 def get_position(engine, position_id):

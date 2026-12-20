@@ -1,17 +1,47 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { exportRunUrl, fetchDates, fetchRuns } from '../api'
+import { deleteRun, exportRunUrl, fetchDates, fetchRuns } from '../api'
 import type { ScanRun } from '../types'
 import DataTable from '../components/DataTable.vue'
 import RunSummary from '../components/RunSummary.vue'
 import { formatDateTime } from '../format'
+
+const BUY_COMPACT_COLS = [
+  '代码',
+  '名称',
+  '买入分数',
+  '收盘价',
+  '次日最高可买价',
+  '错过补买最高价',
+  '止损参考价',
+  '止盈参考价',
+  '建议单票仓位',
+  '剩余可开仓数'
+]
+
+const SELL_COMPACT_COLS = [
+  '代码',
+  '名称',
+  '操作建议',
+  '触发原因',
+  '买入价',
+  '最新收盘价',
+  '当前盈亏率',
+  '持仓天数',
+  '近3日破位天数',
+  '持仓市值',
+  '止损线',
+  '止盈启动线'
+]
 
 const dates = ref<string[]>([])
 const selectedDate = ref('')
 const runs = ref<ScanRun[]>([])
 const selectedRunId = ref('')
 const loading = ref(true)
+const deleting = ref(false)
 const error = ref('')
+const feedback = ref('')
 const tab = ref<'buy' | 'sell'>('buy')
 
 const selectedRun = computed(() => runs.value.find((run) => run.run_id === selectedRunId.value) || null)
@@ -24,21 +54,17 @@ const currentExportUrl = computed(() =>
   selectedRun.value ? exportRunUrl(selectedRun.value.run_id, tab.value) : ''
 )
 
-async function loadDates() {
-  loading.value = true
-  error.value = ''
-  try {
-    const result = await fetchDates()
-    dates.value = result.dates
-    selectedDate.value = result.dates[0] || ''
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    loading.value = false
+function statusLabel(status: string) {
+  const map: Record<string, string> = {
+    succeeded: '成功',
+    failed: '失败',
+    running: '运行中',
+    skipped: '跳过'
   }
+  return map[status] ?? status
 }
 
-watch(selectedDate, async (date) => {
+async function loadRunsForDate(date: string) {
   if (!date) {
     runs.value = []
     selectedRunId.value = ''
@@ -55,6 +81,48 @@ watch(selectedDate, async (date) => {
   } finally {
     loading.value = false
   }
+}
+
+async function loadDates() {
+  loading.value = true
+  error.value = ''
+  try {
+    const result = await fetchDates()
+    dates.value = result.dates
+    const nextDate = result.dates.includes(selectedDate.value) ? selectedDate.value : result.dates[0] || ''
+    const unchanged = nextDate === selectedDate.value
+    selectedDate.value = nextDate
+    if (unchanged) {
+      await loadRunsForDate(nextDate)
+    }
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err)
+    loading.value = false
+  }
+}
+
+async function handleDeleteRun() {
+  const run = selectedRun.value
+  if (!run) return
+  if (!window.confirm(`确认删除批次 ${run.run_id}（${formatDateTime(run.started_at)}）？不会影响行情数据和持仓记录。`)) {
+    return
+  }
+  deleting.value = true
+  error.value = ''
+  feedback.value = ''
+  try {
+    await deleteRun(run.run_id)
+    feedback.value = `已删除批次 ${run.run_id}`
+    await loadDates()
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    deleting.value = false
+  }
+}
+
+watch(selectedDate, (date) => {
+  loadRunsForDate(date)
 })
 
 onMounted(loadDates)
@@ -83,12 +151,22 @@ onMounted(loadDates)
         <select v-model="selectedRunId">
           <option value="">无批次</option>
           <option v-for="run in runs" :key="run.run_id" :value="run.run_id">
-            {{ formatDateTime(run.started_at) }}
+            {{ formatDateTime(run.started_at) }} · {{ statusLabel(run.status) }}
           </option>
         </select>
       </label>
+      <button
+        v-if="selectedRun"
+        type="button"
+        class="btn-danger filter-delete-btn"
+        :disabled="deleting || selectedRun.status === 'running'"
+        @click="handleDeleteRun"
+      >
+        {{ deleting ? '删除中...' : '删除该批次' }}
+      </button>
     </div>
 
+    <p v-if="feedback" class="notice">{{ feedback }}</p>
     <p v-if="loading" class="empty">正在读取归档...</p>
     <p v-else-if="error" class="error">{{ error }}</p>
     <template v-else>
@@ -105,8 +183,20 @@ onMounted(loadDates)
         </div>
         <a v-if="currentExportUrl" class="btn-export" :href="currentExportUrl" download>导出当前 CSV</a>
       </div>
-      <DataTable v-if="tab === 'buy'" :rows="selectedRun?.buy_signals || []" empty-text="该批次没有买入候选。" />
-      <DataTable v-else :rows="selectedRun?.sell_checks || []" empty-text="该批次没有卖出检查记录。" />
+      <DataTable
+        v-if="tab === 'buy'"
+        table-key="buy"
+        :compact-columns="BUY_COMPACT_COLS"
+        :rows="selectedRun?.buy_signals || []"
+        empty-text="该批次没有买入候选。"
+      />
+      <DataTable
+        v-else
+        table-key="sell"
+        :compact-columns="SELL_COMPACT_COLS"
+        :rows="selectedRun?.sell_checks || []"
+        empty-text="该批次没有卖出检查记录。"
+      />
     </template>
   </div>
 </template>

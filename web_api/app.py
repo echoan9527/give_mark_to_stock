@@ -13,7 +13,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from scan_service import db, position_repo, store
+from scan_service import db, market_repo, position_repo, store
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -109,6 +109,32 @@ def run_detail(run_id: str):
     return result
 
 
+@app.delete("/api/v1/runs/{run_id}")
+def delete_run(run_id: str):
+    engine = get_db_engine()
+    existing = store.get_run(engine, run_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="批次不存在")
+    if existing.get("status") == "running":
+        raise HTTPException(status_code=409, detail="无法删除正在运行的批次，请等待任务结束")
+    store.delete_run(engine, run_id)
+    return {"deleted": True, "run_id": run_id}
+
+
+@app.get("/api/v1/market/breadth")
+def market_breadth(days: int = Query(60, ge=5, le=180)):
+    return {
+        "days": days,
+        "thresholds": {
+            "strong_ma20": 0.55,
+            "neutral_ma20": 0.35,
+            "strong_ma60": 0.45,
+            "neutral_ma60": 0.25,
+        },
+        "series": market_repo.compute_market_breadth_history(get_db_engine(), days=days),
+    }
+
+
 @app.get("/api/v1/runs/{run_id}/export")
 def export_run(run_id: str, kind: Literal["buy", "sell"] = Query("buy")):
     content, filename = store.export_run_csv(get_db_engine(), run_id, kind=kind)
@@ -184,7 +210,7 @@ def trigger_scan(payload: ScanTriggerRequest = ScanTriggerRequest()):
 
 @app.get("/api/v1/positions")
 def list_positions(status: Literal["open", "closed", "all"] = Query("open")):
-    return {"positions": position_repo.list_positions(get_db_engine(), status=status)}
+    return {"positions": position_repo.list_positions(get_db_engine(), status=status, include_quotes=True)}
 
 
 @app.post("/api/v1/positions", status_code=201)
