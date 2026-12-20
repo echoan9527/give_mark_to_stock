@@ -177,7 +177,8 @@ button:hover {
 .content {
   height: 100vh;
   min-width: 0;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
   padding: 16px;
 }
 
@@ -185,14 +186,12 @@ button:hover {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  height: 100%;
-  min-height: 0;
+  min-height: 100%;
   min-width: 0;
-  overflow: hidden;
 }
 
 .view > .table-block {
-  flex: 1 1 auto;
+  flex: 1 0 auto;
 }
 
 .page-head,
@@ -331,6 +330,7 @@ select {
 
 .table-wrap {
   flex: 1 1 auto;
+  max-height: 65vh;
   min-height: 0;
   min-width: 0;
   overflow: auto;
@@ -790,11 +790,17 @@ tr:hover td {
   margin-top: 8px;
   width: 100%;
   overflow-x: auto;
+  transition: opacity 0.2s ease;
+}
+
+.chart-wrap.is-loading {
+  opacity: 0.5;
 }
 
 .breadth-svg {
   width: 100%;
   min-width: 520px;
+  max-height: 220px;
   height: auto;
   display: block;
 }

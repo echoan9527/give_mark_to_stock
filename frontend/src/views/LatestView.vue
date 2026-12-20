@@ -184,7 +184,6 @@ onUnmounted(stopPolling)
       <p v-if="data?.stale_notice" class="warning">{{ data.stale_notice }}</p>
       <RunSummary :run="data?.result || null" title="最新成功批次" />
       <RunSummary v-if="data?.recent_run?.run_id !== data?.result?.run_id" :run="data?.recent_run || null" title="最近任务状态" />
-      <BreadthChart ref="breadthChartRef" />
 
       <div class="tabs-bar">
         <div class="tabs">
@@ -213,6 +212,8 @@ onUnmounted(stopPolling)
         :rows="data?.result?.sell_checks || []"
         empty-text="该批次没有持仓卖出检查记录。"
       />
+
+      <BreadthChart ref="breadthChartRef" />
     </template>
   </div>
 </template>

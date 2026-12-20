@@ -125,6 +125,7 @@ onMounted(load)
           <span v-if="activePoint.bench_close !== null" class="readout-bench">
             沪深300 {{ activePoint.bench_close.toFixed(1) }}
           </span>
+          <span v-if="loading" class="hint-text">更新中...</span>
         </div>
       </div>
       <div class="view-switch">
@@ -141,10 +142,10 @@ onMounted(load)
       </div>
     </div>
 
-    <p v-if="loading" class="empty">正在计算市场宽度走势...</p>
-    <p v-else-if="error" class="error">{{ error }}</p>
+    <p v-if="loading && !series.length" class="empty">正在计算市场宽度走势...</p>
+    <p v-else-if="error && !series.length" class="error">{{ error }}</p>
     <p v-else-if="!series.length" class="empty">暂无历史日线数据，完成一次全量扫描后将自动展示走势图。</p>
-    <div v-else class="chart-wrap">
+    <div v-else class="chart-wrap" :class="{ 'is-loading': loading }">
       <svg
         :viewBox="`0 0 ${WIDTH} ${HEIGHT}`"
         class="breadth-svg"
