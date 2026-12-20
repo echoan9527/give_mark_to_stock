@@ -44,18 +44,19 @@ const ma60Path = computed(() => {
 const xTicks = computed(() => {
   const n = series.value.length
   if (!n) return []
-  const indices = new Set<number>([0, n - 1])
-  const step = Math.max(1, Math.floor((n - 1) / 4))
-  for (let i = step; i < n - 1; i += step) {
-    indices.add(i)
-  }
-  return Array.from(indices)
-    .sort((a, b) => a - b)
-    .map((idx) => ({
+  if (n <= 5) {
+    return series.value.map((pt, idx) => ({
       idx,
       x: xAt(idx, n),
-      label: series.value[idx].date.slice(5)
+      label: pt.date.slice(5)
     }))
+  }
+  const indices = Array.from({ length: 5 }, (_, i) => Math.round((i * (n - 1)) / 4))
+  return Array.from(new Set(indices)).map((idx) => ({
+    idx,
+    x: xAt(idx, n),
+    label: series.value[idx].date.slice(5)
+  }))
 })
 
 const activePoint = computed(() => {
@@ -228,6 +229,24 @@ onMounted(load)
           {{ t.label }}
         </text>
       </svg>
+    </div>
+
+    <div class="breadth-guide">
+      <div class="breadth-guide-item">
+        <span class="guide-dot guide-dot-ma20"></span>
+        <span>
+          <strong>MA20 宽度</strong>：收盘价站上 20 日均线（约 1 个月均价）的主板股票占比，反映<strong>短期赚钱效应</strong>（强市 ≥ 55%，中性 ≥ 35%）。
+        </span>
+      </div>
+      <div class="breadth-guide-item">
+        <span class="guide-dot guide-dot-ma60"></span>
+        <span>
+          <strong>MA60 宽度</strong>：收盘价站上 60 日均线（约 1 季度均价）的主板股票占比，反映<strong>中期趋势基础</strong>（强市 ≥ 45%，中性 ≥ 25%）。
+        </span>
+      </div>
+      <p class="breadth-guide-rule">
+        环境判定：除上述宽度达标外，还需沪深 300 站上 MA20 且 MA20 上行（强市另需指数站上 MA60），任一条件不满足即判为弱市。
+      </p>
     </div>
   </section>
 </template>
