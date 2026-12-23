@@ -1,6 +1,7 @@
 __pycache__/
 *.py[cod]
 .env
+.agents/skills/deploy-seoul-server/
 data/
 live_outputs/
 stock_data_cache*/
